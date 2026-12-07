@@ -10,29 +10,7 @@
 
 ## 一、端到端分析流程总览
 
-```mermaid
-flowchart TD
-    U["1. 研究者在 AI 对话框输入<br/>原始 .h5 文件夹 + 实验设计描述"] --> G1
-
-    subgraph UP["上游信号处理与质控（由 AxonFlow 本地确定性执行，零算法分叉）"]
-        G1["Gate 1 · 硬件审计与实验设计对齐<br/>mea doctor / mea init → 生成 experiment_sheet.xlsx<br/>确认动物重复 (subject_id)、阶段起止时间与刺激信息"]
-        G2["Gate 2 · 快速预检与漂移诊断（数分钟 · CPU）<br/>mea precheck → 闭环坏通道降级 / MUA 漂移归因 / LFP 硬件门控<br/>产出 qc_report.html"]
-        G3["Gate 3 · 全记录一次 Spike Sorting<br/>mea upstream → AP 预处理 + Kilosort4/MountainSort5 + 后处理<br/>导出 spike_waveform_review.html"]
-        G1 --> G2 --> G3
-    end
-
-    G3 --> H{"人工波形审核停机点<br/>（AI 必须暂停 · 严禁代填）"}
-    H -->|"研究者在浏览器逐单元审核<br/>导出 manual_waveform_review.csv"| LOCK["mea resume<br/>核验审核 SHA-256 指纹并冻结<br/>bundle_lock.json"]
-
-    subgraph DOWN["下游统计分析（全部基于锁定数据包秒级运行，可反复迭代）"]
-        LOCK --> R1["路径 A · 常规标准实验（80% 场景）<br/>mea analyze（给药-洗脱 / 量效 / 阻断剂+刺激 / 多组队列对比）<br/>mea report → summary_report.html + methods_draft.md"]
-        LOCK --> R2["路径 B · 个性化与复杂建模（20% 场景）<br/>基于 maxone_mea.downstream 原语或 playbooks/ 定制脚本<br/>（多尺度滑窗动力学 / 空间距离耦合 / 多维表型筛选等）"]
-        R2 --> VAL["Gate 4 · 强制出口校验<br/>scripts/validate_custom_analysis.py<br/>核查锁哈希 / 有效时长分母 / 零放电完整网格 / 零伪重复"]
-    end
-
-    R1 --> OUT["最终交付<br/>可溯源统计表 (CSV/Parquet) · 矢量图表 (SVG/PNG) · 英文 Methods 草稿"]
-    VAL -->|"校验通过"| OUT
-```
+![AxonFlow-Agent 端到端 HD-MEA 科研分析工作流](assets/workflow_overview.svg)
 
 ### 核心设计原则（不可绕过的科研护栏）
 - **零算法分叉（Zero-Fork）**：所有滤波、坏通道降级、伪迹掩膜、刺激消隐与分选均由共享核心 `axonflow==2.0.4` 本地执行，与人类直接运行 `AxonFlow` CLI 逐比特一致。
