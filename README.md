@@ -12,6 +12,8 @@
 
 ![AxonFlow-Agent 端到端 HD-MEA 科研分析工作流](assets/workflow_overview.svg)
 
+下载 [高清 PNG（6960 × 6840）](assets/workflow_overview.png) · [可编辑 SVG](assets/workflow_overview.svg) · [矢量 PDF](assets/workflow_overview.pdf)
+
 ### 核心设计原则（不可绕过的科研护栏）
 - **零算法分叉（Zero-Fork）**：所有滤波、坏通道降级、伪迹掩膜、刺激消隐与分选均由共享核心 `axonflow==2.0.4` 本地执行，与人类直接运行 `AxonFlow` CLI 逐比特一致。
 - **强制人工审核停机**：到达 `spike_waveform_review.html` 时，AI 规则（[`SKILL.md`](SKILL.md)）与底层代码双重拦截，必须由研究者亲自审核并导出带 SHA-256 指纹的 CSV 才能锁定数据包。
