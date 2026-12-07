@@ -1,0 +1,4 @@
+interface:
+  display_name: "AxonFlow Agent"
+  short_description: "Guided HD-MEA QC/drift diagnosis, stim/challenge analysis, and bespoke drug-rescue modeling powered by AxonFlow"
+  default_prompt: "Use $axonflow-agent to audit my MaxOne H5 cohort, diagnose MUA drift and QC, guide waveform curation, and design downstream pharmacology or drug-rescue analysis."

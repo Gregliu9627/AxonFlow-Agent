@@ -1,0 +1,3 @@
+# Install the shared, hash-locked AxonFlow scientific core (`axonflow`)
+axonflow==2.0.4
+matplotlib>=3.8
