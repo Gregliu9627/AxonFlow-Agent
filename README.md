@@ -1,10 +1,10 @@
 # AxonFlow-Agent
 
-**Version 2.0.4** · Companion AI Research Agent for [AxonFlow](https://github.com/Gregliu9627/AxonFlow)
+**Version 2.0.5** · Companion AI Research Agent for [AxonFlow](https://github.com/Gregliu9627/AxonFlow)
 
 `AxonFlow-Agent` 是一个面向高密度微电极阵列（HD-MEA，当前内置 MaxWell MaxOne 完整支持并支持平台扩展）的**通用 AI 科研分析技能包（Agent Skill）**。
 
-用户只需在熟悉的 AI 对话框里提供原始 `.h5` 文件夹并描述自己的实验设计，AI 即可调用锁定版本的 [`AxonFlow`](https://github.com/Gregliu9627/AxonFlow)（`axonflow==2.0.4`）完成从数据预检、质控漂移诊断、全记录 Spike Sorting 到个性化下游统计建模与论文 Methods 草稿生成的全流程；并在关键的**人工波形审核环节自动暂停**，等待研究者在浏览器中完成逐单元核查后再继续后续分析。
+用户只需在熟悉的 AI 对话框里提供原始 `.h5` 文件夹并描述自己的实验设计，AI 即可调用锁定版本的 [`AxonFlow`](https://github.com/Gregliu9627/AxonFlow)（`axonflow==2.0.5`）完成从数据预检、质控漂移诊断、全记录 Spike Sorting 到个性化下游统计建模与论文 Methods 草稿生成的全流程；并在关键的**人工波形审核环节自动暂停**，等待研究者在浏览器中完成逐单元核查后再继续后续分析。
 
 ---
 
@@ -15,7 +15,7 @@
 下载 [高清 PNG（6960 × 6840）](assets/workflow_overview.png) · [可编辑 SVG](assets/workflow_overview.svg) · [矢量 PDF](assets/workflow_overview.pdf)
 
 ### 核心设计原则（不可绕过的科研护栏）
-- **零算法分叉（Zero-Fork）**：所有滤波、坏通道降级、伪迹掩膜、刺激消隐与分选均由共享核心 `axonflow==2.0.4` 本地执行，与人类直接运行 `AxonFlow` CLI 逐比特一致。
+- **零算法分叉（Zero-Fork）**：所有滤波、坏通道降级、伪迹掩膜、刺激消隐与分选均由共享核心 `axonflow==2.0.5` 本地执行，与人类直接运行 `AxonFlow` CLI 逐比特一致。
 - **强制人工审核停机**：到达 `spike_waveform_review.html` 时，AI 规则（[`SKILL.md`](SKILL.md)）与底层代码双重拦截，必须由研究者亲自审核并导出带 SHA-256 指纹的 CSV 才能锁定数据包。
 - **生物学重复与有效时间严谨性**：严格区分独立动物/切片（`subject_id`）与神经元/电极，禁止伪重复；所有放电率均按扣除掩膜与脉冲消隐后的 `valid_duration_s` 计算，并保留完整零放电单元网格。
 - **数据不出本地**：原始 `.raw.h5` 仅在本地电脑或实验室 GPU 服务器处理，不会上传至云端大模型。
@@ -62,6 +62,9 @@ git clone https://github.com/Gregliu9627/AxonFlow-Agent.git ~/.claude/skills/axo
 
 # OpenAI Codex CLI
 git clone https://github.com/Gregliu9627/AxonFlow-Agent.git ~/.codex/skills/axonflow-agent
+
+# Cursor / Windsurf（按 IDE 配置在工作区或全局 Skills 目录加载 `SKILL.md`）
+git clone https://github.com/Gregliu9627/AxonFlow-Agent.git .cursor/skills/axonflow-agent
 ```
 
 ### 第 3 步：打开 AI 对话框，直接描述数据路径与实验设计
@@ -124,5 +127,5 @@ python "$SKILL_DIR/scripts/validate_custom_analysis.py" \
 - [`references/`](references) — 7 份按需加载的专题技术参考（质控与漂移、刺激与高钾挑战、LFP 硬件门控、下游原语 API、药物逆转建模、表型特征、SUA 分类与论文出图）
 - [`playbooks/`](playbooks) — 3 套经完整回归测试验证的高阶下游分析模板
 - [`scripts/validate_custom_analysis.py`](scripts/validate_custom_analysis.py) — 自定义下游产出物的自动化统计学与溯源出口校验器
-- [`requirements.txt`](requirements.txt) — 锁定共享核心 `axonflow==2.0.4`
+- [`requirements.txt`](requirements.txt) — 通过 Git Tag（`@v2.0.5`）锁定共享核心 `axonflow`（可直接 `pip install -r requirements.txt` 安装）
 - [`tests/`](tests) — 端到端 Playbook、出口校验反例与跨仓一致性回归测试

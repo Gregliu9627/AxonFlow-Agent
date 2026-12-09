@@ -1,11 +1,11 @@
 ---
 name: axonflow-agent
-description: AI research agent for MaxWell MaxOne HD-MEA pharmacology, evoked stimulation (electrical/optogenetic/high-K+), longitudinal drift diagnosis, and personalized drug-screening modeling (Sham/SNI + Ketamine rescue trajectories). Powered by the locked scientific core `axonflow==2.0.4` (zero algorithm fork). Use for Chinese or English requests involving MEA分析、MUA下降/信号漂移排查、电刺激/光遗传/高钾挑战分析、SNI疾病模型与Ketamine药物逆转评分、自定义时间窗动力学、距离依赖功能连接、SUA人工波形审核闭环.
+description: AI research agent for MaxWell MaxOne HD-MEA pharmacology, evoked stimulation (electrical/optogenetic/high-K+), longitudinal drift diagnosis, and personalized drug-screening modeling (Sham/SNI + Ketamine rescue trajectories). Powered by the locked scientific core `axonflow==2.0.5` (zero algorithm fork). Use for Chinese or English requests involving MEA分析、MUA下降/信号漂移排查、电刺激/光遗传/高钾挑战分析、SNI疾病模型与Ketamine药物逆转评分、自定义时间窗动力学、距离依赖功能连接、SUA人工波形审核闭环.
 ---
 
 # AxonFlow Agent (`axonflow-agent`)
 
-This skill pairs **deterministic, bit-identical upstream signal processing** (via the shared core package `axonflow==2.0.4`) with **bespoke, study-design-aware downstream modeling** built strictly on invariant-enforcing primitives (`maxone_mea.downstream`).
+This skill pairs **deterministic, bit-identical upstream signal processing** (via the shared core package `axonflow==2.0.5`) with **bespoke, study-design-aware downstream modeling** built strictly on invariant-enforcing primitives (`maxone_mea.downstream`).
 
 > **Zero-Fork Rule**: Never write ad-hoc raw-H5 filtering, homemade spike sorters, or unmasked rate calculations. Upstream always runs through `mea` (`maxone_mea.cli`) to produce a hash-locked `derivatives/bundle_lock.json`. All personalized downstream scripts must consume `load_canonical_bundle()` and `maxone_mea.downstream` primitives, then pass `scripts/validate_custom_analysis.py`.
 
@@ -18,19 +18,23 @@ This skill pairs **deterministic, bit-identical upstream signal processing** (vi
 - **Writing Custom Downstream Python Scripts (`maxone_mea.downstream` API)**: Read [references/downstream-primitives-api.md](references/downstream-primitives-api.md).
 - **Disease Phenotype Axis & Ketamine Drug-Rescue Screening**: Read [references/drug-screening-modeling.md](references/drug-screening-modeling.md) and [references/phenotype-signatures.md](references/phenotype-signatures.md).
 - **LFP Hardware Eligibility (<5 Hz HPF Gate), PAC & Spike-Field**: Read [references/lfp-eligibility.md](references/lfp-eligibility.md).
-- **SUA Waveform Taxonomy (W/A/P/E Views) & Publication Figures**: Read [references/sua-and-figures.md](references/sua-and-figures.md).
+- **SUA Waveform Taxonomy (W/A/P/E/T Views) & Publication Figures**: Read [references/sua-and-figures.md](references/sua-and-figures.md).
+
+### Runtime Environment & Path Discovery (Stateless Subshells)
+- Each agent terminal command runs in a fresh shell where `conda activate` does not persist. Discover the installed `mea` / `python` binary explicitly (e.g. `MEA_BIN=$(command -v mea || true); [ -n "$MEA_BIN" ] || for p in "$HOME"/.conda/envs/mea-analysis/bin/mea "$HOME"/mamba/envs/mea-analysis/bin/mea "$HOME"/mambaforge/envs/mea-analysis/bin/mea "$HOME"/miniforge3/envs/mea-analysis/bin/mea "$HOME"/miniconda3/envs/mea-analysis/bin/mea "$HOME"/anaconda3/envs/mea-analysis/bin/mea /home/anaconda3/envs/mea-analysis/bin/mea /opt/conda/envs/mea-analysis/bin/mea; do [ -x "$p" ] && MEA_BIN="$p" && break; done` and `PY_BIN="$(dirname "$MEA_BIN")/python"`) and invoke `"$MEA_BIN"` / `"$PY_BIN"` directly instead of chaining `conda activate`.
+- Resolve `SKILL_DIR` to the actual installed folder containing this `SKILL.md` (checking `~/.agents/skills/axonflow-agent`, `~/.claude/skills/axonflow-agent`, `~/.codex/skills/axonflow-agent`, `~/.cursor/skills/axonflow-agent`, or the current skill path) before running any script under `playbooks/` or `scripts/`.
 
 ---
 
 ## 2. Four-Gate Conversational Operating Protocol
 
 ### Gate 1 — Hardware Audit & Study-Design Alignment (Before Compute)
-1. Run `mea doctor --dir <project>` and `mea init --h5-dir <raw_dir> --out <project>` to inspect measured HDF5 durations, sampling rates, hardware HPF (`1 Hz` vs `300 Hz`), internal event counts, and required cache GiB.
+1. Run `mea init --h5-dir <raw_dir> --out <project>` followed by `mea doctor --dir <project>` to generate the project skeleton and inspect measured HDF5 durations, sampling rates, hardware HPF (`1 Hz` vs `300 Hz`), internal event counts, and required cache GiB.
 2. Confirm with the user in concise language before editing `experiment_sheet.xlsx`:
    - **Biological Replicate (`subject_id`)**: Which slices come from the same animal/donor? (Electrodes and sorted units are NEVER independent $N$.)
-   - **Phase Semantics & Timings**: Exact phase transition times (`20m`, `MM:SS`, and `END` supported) and roles (`baseline`, `pretreatment_blocker`, `drug`, `challenge_depolarizing`, `washout`, `viability_positive_control`).
+   - **Phase Semantics & Timings**: Exact phase transition times (prefer seconds `1200`, minutes `'20m'`, hours `'1.5h'`, or `'END'`; avoid unformatted `MM:SS` in Excel which auto-converts to `HH:MM:SS`) and roles (`baseline`, `pretreatment_blocker`, `drug`, `challenge_depolarizing`, `washout`, `viability_positive_control`).
    - **Stimulus Source** (if evoked): H5 internal `/events`, regular train specs (`start_time`, `frequency_hz`, `n_pulses`), or external TTL CSV.
-   - **Prespecified Primary View**: If comparing W/A/P/E unit strata across groups, record the primary view *before* inspecting group differences (`auto` is prohibited).
+   - **Prespecified Primary View**: If comparing W/A/P/E/T unit strata across groups, record the primary view *before* inspecting group differences (`auto` is prohibited).
 
 ### Gate 2 — Pre-Sorting QC, Drift & Reference Co-Pilot (Minutes, CPU)
 Run:
@@ -47,22 +51,23 @@ Run:
 ```bash
 mea upstream <project>
 ```
-- When the run pauses for manual waveform curation (`spike_waveform_review.html`), **STOP and ask the user to inspect the HTML page and export `manual_waveform_review.csv`**.
+- When the run pauses for manual waveform curation (`spike_waveform_review.html`), **STOP and ask the user to inspect the HTML page and export `manual_waveform_review.csv`**. If running on a headless remote Linux GPU server, provide the exact `scp <user>@<host>:<project>/derivatives/group/<sorter>/waveform_review/spike_waveform_review.html .` download command so the researcher can open the single-file HTML locally, click to exclude bad units, export `manual_waveform_review.csv`, and `scp` it back.
 - **Hard Prohibition**: Never fabricate a review CSV on the user's behalf and never pass `--ignore-manual-curation` unless the user explicitly instructs you in writing to bypass manual curation for an exploratory smoke test.
 - Once the user provides the CSV, lock the Canonical MEA Bundle:
 ```bash
 mea resume <project> --review-csv /path/to/manual_waveform_review.csv
 ```
+- **Resume-Safe Multi-Slice Sorting**: `mea upstream` defaults to `--skip-completed` and cleans stale `prepared_ap` caches strictly per recording (never wiping healthy caches of completed slices). Pass `--clean-prepared-on-the-fly` on tight-disk multi-slice runs to reclaim `prepared_ap/recording.dat` right after each slice's `postprocess` completes.
 
 ### Gate 4 — Personalized Downstream Modeling & Mandatory Exit Audit
 Once `derivatives/bundle_lock.json` is frozen:
-- **For standard 80% designs**: Run `mea analyze <project> --recipe <washin-washout | dose-response | blocker-challenge | cohort-compare>` followed by `mea report <project>`.
+- **For standard 80% designs**: Run `mea analyze <project> --recipe <washin-washout | dose-response | blocker-challenge | cohort-compare>` followed by `mea report <project>` (`washin-washout` defaults to `--no-detrend` so persistent suppression is never falsely flattened into washout recovery; pass `--detrend` only when an explicit linear baseline–washout rundown model is scientifically justified).
 - **For complex, personalized 20% designs**: Adapt one of the bundled playbooks in [`playbooks/`](playbooks) or author a project script under `<project>/custom_analysis/` using **only** `maxone_mea.downstream`:
   - [`playbooks/sni_ketamine_rescue_screen.py`](playbooks/sni_ketamine_rescue_screen.py): Multi-dimensional Sham/SNI disease axis, Ketamine vector alignment, Vehicle DiD, and log-octave silencing/hypersynchrony toxicity penalty.
   - [`playbooks/sliding_window_pkpd.py`](playbooks/sliding_window_pkpd.py): Multi-timescale sliding windows, wash-in onset time-constant ($\tau$), plateau stability, and baseline–washout rundown detrending.
   - [`playbooks/spatial_distance_coupling.py`](playbooks/spatial_distance_coupling.py): Translation/rotation-invariant distance-dependent STTC decay $C(d)$ and active-area spatial dispersion (avoiding invalid rigid cortical layer assignments on deformed slices).
-- **Mandatory Exit Check**: Before reporting any custom output to the user, run:
+- **Mandatory Exit Check**: Resolve `$SKILL_DIR` to the installed directory containing this `SKILL.md` (e.g., `~/.agents/skills/axonflow-agent`), and before reporting any custom output to the user, run:
 ```bash
 python "$SKILL_DIR/scripts/validate_custom_analysis.py" <custom_output_dir> --bundle <project>/derivatives
 ```
-Every custom directory must pass all contract checks (`run_manifest.json` present, `bundle_lock.json` SHA-256 bound, explicit `valid_duration_s` denominators, complete zero-firing grids, no unit/electrode pseudoreplication in `p_value` tables, and non-empty source-data CSVs beside figures).
+Every custom directory must pass all contract checks (`run_manifest.json` present, `bundle_lock.json` SHA-256 bound, explicit `valid_duration_s` denominators and `firing_rate_hz == n_spikes / valid_duration_s` arithmetic, complete zero-firing grids, no unit/electrode or summary-row pseudoreplication or underpowered finite `p_value`s, and non-empty source-data CSVs beside figures).

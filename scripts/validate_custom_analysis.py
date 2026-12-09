@@ -24,25 +24,54 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
+import numpy as np
 import pandas as pd
-
 from maxone_mea.contracts import read_table
-from maxone_mea.downstream import BaselineAnchor, SubjectInferenceEngine, bundle_lock_path, load_canonical_bundle
+from maxone_mea.downstream import (
+    BaselineAnchor,
+    ExposureClock,
+    SubjectInferenceEngine,
+    bundle_lock_path,
+    load_canonical_bundle,
+)
 from maxone_mea.provenance import full_sha256, read_run_manifest, stale_manifest_inputs
 
-_INFERENTIAL_COLUMNS = frozenset(
-    {
-        "p_value",
-        "fdr_q_value",
-        "q_value",
-        "p_adj",
-        "wilcoxon_p",
-        "mannwhitney_p",
-    }
+_INFERENTIAL_COL_RE = re.compile(
+    r"(?:^|_)(?:p_?val(?:ue)?|p_?raw|p_?unadj|p_?primary|p_?secondary|p_?adj|"
+    r"p_?wilcoxon|p_?mannwhitney|p_?mwu|p_?ttest|p_?anova|p_?kruskal|p_?ks|"
+    r"p_?holm|p_?bonferroni|p_?perm(?:utation)?|"
+    r"q_?val(?:ue)?|q_?bh|q_?fdr|fdr(?:_q)?(?:_value)?|padj|pvalue|qvalue|"
+    r"wilcoxon_p|mannwhitney_p|mwu_p|ttest_p|anova_p|kruskal_p|ks_p|perm_p|permutation_p)(?:$|_)",
+    flags=re.IGNORECASE,
 )
+_WASHOUT_WORD_RE = re.compile(r"(?:^|[^a-z])(?:washout|wash|recovery)(?:$|[^a-z])", re.IGNORECASE)
+_VIABILITY_WORD_RE = re.compile(r"(?:^|[^a-z])(?:kcl|viability|high_k|high-k|4-ap|4ap)(?:$|[^a-z])", re.IGNORECASE)
+
+
+def _classify_semantic_stage(role: str, phase: str, condition: str = "") -> str:
+    """Role-first semantic stage classifier that never mislabels `drug_washin` as washout."""
+    r_low = str(role or "").strip().lower()
+    if r_low == "baseline":
+        return "baseline"
+    if r_low in {"washout", "recovery"}:
+        return "washout"
+    if r_low in {"viability_positive_control", "challenge_depolarizing"}:
+        return "viability"
+    if r_low in {"drug", "treatment", "intervention", "pretreatment_blocker", "blocker"}:
+        return "treatment"
+    txt = f"{str(phase or '').strip().lower()} {str(condition or '').strip().lower()}".strip()
+    if txt.startswith("baseline") or txt == "baseline":
+        return "baseline"
+    if _WASHOUT_WORD_RE.search(txt):
+        return "washout"
+    if _VIABILITY_WORD_RE.search(txt):
+        return "viability"
+    return "treatment"
 _PSEUDOREPLICATION_ENTITY_COLUMNS = frozenset(
     {
         "unit_id",
@@ -50,12 +79,47 @@ _PSEUDOREPLICATION_ENTITY_COLUMNS = frozenset(
         "channel_id",
         "electrode_id",
         "spike_index",
-        "source",
-        "target",
     }
 )
-_SPARSE_OBSERVATION_COLUMNS = frozenset({"burst_id", "source", "target", "pulse_id"})
-_RATE_COLUMNS = ("firing_rate_hz", "burst_rate_per_min")
+_SUB_SUBJECT_SLICE_COLUMNS = frozenset(
+    {
+        "recording_id",
+        "experimental_unit_id",
+        "slice_id",
+    }
+)
+_SPARSE_OBSERVATION_COLUMNS = frozenset({"burst_id", "pulse_id"})
+_REPLICATE_COUNT_COLUMNS = (
+    "n_pairs",
+    "n_subjects",
+    "n_animals",
+    "n_donors",
+    "n_replicates",
+    "n_experimental_units",
+    "n_paired_subjects",
+    "n_first",
+    "n_second",
+    "n_vehicle_subjects",
+    "n_treatment_subjects",
+    "n_reference_subjects",
+    "n_comparison_subjects",
+    "n_group_a",
+    "n_group_b",
+    "n_obs",
+    "n",
+)
+_APPROVED_SUA_TIERS = frozenset({"SUA_strict", "SUA_lenient"})
+_RATE_COLUMNS = (
+    "firing_rate_hz",
+    "burst_rate_per_min",
+    "population_rate_hz",
+    "mua_rate_hz",
+    "evoked_rate_hz",
+)
+_RATE_COL_RE = re.compile(
+    r"(?:^|_)(?:firing_|spike_|mua_|population_|evoked_)?rate(?:_per_good_channel)?_hz$",
+    re.IGNORECASE,
+)
 _GRID_ENTITY_COLUMNS = ("unit_id", "channel_id", "electrode_id")
 _GRID_WINDOW_COLUMNS = ("event_id", "window_id")
 
@@ -64,10 +128,30 @@ def _issue(code: str, path: Path, message: str) -> dict[str, str]:
     return {"code": code, "path": str(path), "message": message}
 
 
+def _is_hidden_relpath(path: Path, root: Path) -> bool:
+    return any(part.startswith(".") for part in path.relative_to(root).parts)
+
+
+def _is_graph_edge_table(cols: set[str]) -> bool:
+    return {"source", "target"} <= cols
+
+
+def _inferential_columns(cols: set[str]) -> list[str]:
+    return sorted(c for c in cols if _INFERENTIAL_COL_RE.search(c))
+
+
 def _discover_unique_tables(out_dir: Path) -> tuple[list[Path], list[tuple[Path, Path]]]:
-    """Return top-level tables plus `(parquet_path, csv_path)` pairs sharing a stem."""
-    parquet_map = {p.stem: p for p in sorted(out_dir.glob("*.parquet"))}
-    csv_map = {p.stem: p for p in sorted(out_dir.glob("*.csv"))}
+    """Recursively discover `.parquet`/`.csv` tables plus paired stems (excluding hidden paths)."""
+    parquet_map = {
+        p.relative_to(out_dir).with_suffix(""): p
+        for p in sorted(out_dir.rglob("*.parquet"))
+        if p.is_file() and not _is_hidden_relpath(p, out_dir)
+    }
+    csv_map = {
+        p.relative_to(out_dir).with_suffix(""): p
+        for p in sorted(out_dir.rglob("*.csv"))
+        if p.is_file() and not _is_hidden_relpath(p, out_dir)
+    }
     stems = sorted(set(parquet_map) | set(csv_map))
     unique = [parquet_map.get(s, csv_map.get(s)) for s in stems]  # type: ignore[misc]
     pairs = [(parquet_map[s], csv_map[s]) for s in stems if s in parquet_map and s in csv_map]
@@ -78,7 +162,7 @@ def validate_custom_analysis_dir(
     output_dir: str | Path,
     derivatives_dir: str | Path,
     *,
-    quality_tiers: tuple[str, ...] = ("SUA_strict", "SUA_lenient"),
+    quality_tiers: tuple[str, ...] | None = None,
 ) -> tuple[bool, list[dict[str, str]]]:
     """Validate all scientific exit contracts on `output_dir` against `derivatives_dir`."""
     out = Path(output_dir).expanduser().resolve()
@@ -92,7 +176,7 @@ def validate_custom_analysis_dir(
     lock_file = bundle_lock_path(deriv)
     try:
         bundle = load_canonical_bundle(deriv, verify_hashes=True)
-    except Exception as exc:
+    except (OSError, ValueError, KeyError, RuntimeError, json.JSONDecodeError) as exc:
         issues.append(_issue("INVALID_CANONICAL_BUNDLE", lock_file, f"Canonical bundle check failed: {exc}"))
         return False, issues
 
@@ -108,7 +192,17 @@ def validate_custom_analysis_dir(
         manifest_extra = dict(manifest.get("extra") or {})
         fingerprints = manifest.get("input_fingerprints")
         lock_key = str(lock_file.resolve())
-        if not isinstance(fingerprints, dict) or lock_key not in fingerprints:
+        matched_lock_key: str | None = None
+        if isinstance(fingerprints, dict):
+            if lock_key in fingerprints:
+                matched_lock_key = lock_key
+            else:
+                # Allow relocated project bundles (e.g. scp'd off a remote GPU server)
+                # when a single bundle_lock.json entry exists with a matching SHA-256.
+                lock_candidates = [k for k in fingerprints if Path(str(k)).name == "bundle_lock.json"]
+                if len(lock_candidates) == 1:
+                    matched_lock_key = lock_candidates[0]
+        if matched_lock_key is None or not isinstance(fingerprints, dict):
             issues.append(
                 _issue(
                     "UNBOUND_BUNDLE_LOCK",
@@ -117,7 +211,7 @@ def validate_custom_analysis_dir(
                 )
             )
         else:
-            recorded_fp = fingerprints[lock_key]
+            recorded_fp = fingerprints[matched_lock_key]
             actual_sha = full_sha256(lock_file)
             if not isinstance(recorded_fp, dict) or recorded_fp.get("sha256") != actual_sha:
                 issues.append(
@@ -128,6 +222,15 @@ def validate_custom_analysis_dir(
                     )
                 )
         for prob in stale_manifest_inputs(manifest_path):
+            if (
+                matched_lock_key is not None
+                and matched_lock_key != lock_key
+                and str(prob.get("path", "")) == str(matched_lock_key)
+                and isinstance(fingerprints, dict)
+                and isinstance(fingerprints.get(matched_lock_key), dict)
+                and fingerprints[matched_lock_key].get("sha256") == full_sha256(lock_file)
+            ):
+                continue
             issues.append(
                 _issue(
                     "STALE_MANIFEST_INPUT",
@@ -137,11 +240,59 @@ def validate_custom_analysis_dir(
             )
 
     # 3. Protocol expectations derived directly from the locked CanonicalMEABundle
+    resolved_tiers: tuple[str, ...] = ("SUA_strict", "SUA_lenient")
+    if isinstance(manifest, dict):
+        cfg_block_qt = manifest.get("config") or {}
+        if (
+            isinstance(cfg_block_qt, dict)
+            and "quality_tiers" in cfg_block_qt
+            and cfg_block_qt["quality_tiers"] is not None
+        ):
+            raw_qt = cfg_block_qt["quality_tiers"]
+            cand_tiers = (
+                tuple(str(t).strip() for t in raw_qt if str(t).strip())
+                if isinstance(raw_qt, (list, tuple))
+                else ()
+            )
+            bad_manifest_tiers = sorted(set(cand_tiers) - _APPROVED_SUA_TIERS)
+            if not cand_tiers or bad_manifest_tiers:
+                issues.append(
+                    _issue(
+                        "UNAPPROVED_QUALITY_TIERS",
+                        manifest_path,
+                        f"run_manifest.json config.quality_tiers={list(cand_tiers)!r} must be a non-empty subset "
+                        f"of {sorted(_APPROVED_SUA_TIERS)}.",
+                    )
+                )
+            else:
+                resolved_tiers = cand_tiers
+    if quality_tiers is not None:
+        cli_tiers = tuple(str(t).strip() for t in quality_tiers if str(t).strip())
+        bad_cli_tiers = sorted(set(cli_tiers) - _APPROVED_SUA_TIERS)
+        if not cli_tiers or bad_cli_tiers:
+            issues.append(
+                _issue(
+                    "UNAPPROVED_QUALITY_TIERS",
+                    out,
+                    f"Requested quality_tiers={list(cli_tiers)!r} must be a non-empty subset "
+                    f"of {sorted(_APPROVED_SUA_TIERS)}.",
+                )
+            )
+            resolved_tiers = ("SUA_strict", "SUA_lenient")
+        else:
+            resolved_tiers = cli_tiers
+
     expected_recordings = set(bundle.recording_ids)
     expected_units_by_rec = {
-        rec_id: set(bundle.unit_spike_trains(rec_id, quality_tiers=quality_tiers).keys())
+        rec_id: set(bundle.unit_spike_trains(rec_id, quality_tiers=resolved_tiers).keys())
         for rec_id in bundle.recording_ids
     }
+    pulse_recordings: set[str] = set()
+    lfp_eligible_recordings: set[str] = set()
+    clocks_by_rec: dict[str, ExposureClock] = {}
+    shared_clocks_by_rec: dict[str, ExposureClock] = {}
+    expected_event_valid_dur: dict[tuple[str, str], float] = {}
+    expected_event_shared_valid_dur: dict[tuple[str, str], float] = {}
     protocol_events_by_rec: dict[str, set[str]] = {}
     protocol_phases_by_rec: dict[str, set[str]] = {}
     ev_table = bundle.events.copy()
@@ -151,6 +302,51 @@ def validate_custom_analysis_dir(
         sub_ev = ev_table.loc[ev_table["recording_id"].astype(str) == str(rec_id)]
         protocol_events_by_rec[rec_id] = set(sub_ev["event_id"].astype(str))
         protocol_phases_by_rec[rec_id] = set(sub_ev["phase"].astype(str))
+        rec_pulses = bundle.pulses(rec_id)
+        if rec_pulses is not None and not rec_pulses.empty:
+            pulse_recordings.add(rec_id)
+        try:
+            lfp_df_check = bundle.lfp_band_power(rec_id)
+        except (OSError, ValueError, KeyError, RuntimeError):
+            lfp_df_check = None
+        if lfp_df_check is not None:
+            lfp_eligible_recordings.add(rec_id)
+        try:
+            qc_rec = bundle.channel_qc(rec_id)
+            good_ch = (
+                tuple(qc_rec.loc[qc_rec["is_good"], "channel_id"].astype(str))
+                if not qc_rec.empty and "is_good" in qc_rec.columns
+                else None
+            )
+            clk: ExposureClock | None = ExposureClock(
+                rec_id,
+                bundle.recording_duration_s(rec_id),
+                bad_intervals=bundle.bad_intervals(rec_id),
+                pulses=rec_pulses,
+                retained_channel_ids=good_ch,
+            )
+            shared_clk: ExposureClock | None = ExposureClock(
+                rec_id,
+                bundle.recording_duration_s(rec_id),
+                bad_intervals=bundle.bad_intervals(rec_id),
+                pulses=rec_pulses,
+                retained_channel_ids=(),
+            )
+        except (OSError, ValueError, KeyError, RuntimeError):
+            clk = None
+            shared_clk = None
+        if clk is not None:
+            clocks_by_rec[str(rec_id)] = clk
+            for ev_r in sub_ev.itertuples(index=False):
+                expected_event_valid_dur[(str(rec_id), str(ev_r.event_id))] = float(
+                    clk.valid_duration(float(ev_r.start_s), float(ev_r.stop_s))
+                )
+        if shared_clk is not None:
+            shared_clocks_by_rec[str(rec_id)] = shared_clk
+            for ev_r in sub_ev.itertuples(index=False):
+                expected_event_shared_valid_dur[(str(rec_id), str(ev_r.event_id))] = float(
+                    shared_clk.valid_duration(float(ev_r.start_s), float(ev_r.stop_s))
+                )
 
     declared_sliding_by_rec: dict[str, set[str]] | None = None
     raw_decl = manifest_extra.get("declared_windows_by_recording")
@@ -173,6 +369,31 @@ def validate_custom_analysis_dir(
             bundle.recordings[engine_ref.unit_source_column].astype(str).str.strip(),
         )
     )
+    nonempty_unit_recordings = {r for r, u in expected_units_by_rec.items() if len(u) > 0}
+    nonempty_unit_subjects = {
+        rec_to_subject[r] for r in nonempty_unit_recordings if r in rec_to_subject
+    }
+    zero_unit_subjects = expected_subjects - nonempty_unit_subjects
+    raw_decl_pairs_global = manifest_extra.get("expected_subject_stage_pairs")
+    declared_pair_subjects = (
+        {str(k).strip() for k in raw_decl_pairs_global}
+        if isinstance(raw_decl_pairs_global, dict)
+        else set()
+    )
+    subjects_by_group: dict[str, set[str]] = {}
+    subjects_by_arm: dict[str, set[str]] = {}
+    subjects_by_group_arm: dict[tuple[str, str], set[str]] = {}
+    for rec_row in bundle.recordings.itertuples(index=False):
+        s_val = str(getattr(rec_row, engine_ref.unit_source_column)).strip()
+        g_val = str(getattr(rec_row, "group", "")).strip()
+        a_val = str(getattr(rec_row, "treatment_arm", "")).strip()
+        if g_val:
+            subjects_by_group.setdefault(g_val, set()).add(s_val)
+        if a_val:
+            subjects_by_arm.setdefault(a_val, set()).add(s_val)
+        if g_val and a_val:
+            subjects_by_group_arm.setdefault((g_val, a_val), set()).add(s_val)
+
     protocol_phases_by_subject: dict[str, set[str]] = {s: set() for s in expected_subjects}
     for rec_id, phases in protocol_phases_by_rec.items():
         subj = rec_to_subject.get(rec_id)
@@ -183,7 +404,12 @@ def validate_custom_analysis_dir(
     # Classify each subject's semantic stage coverage directly from bundle.events so
     # semantic-stage tables (e.g. baseline / post_treatment / drug_steady_state / washout)
     # are also verified per biological replicate.
-    anchor_ref = BaselineAnchor.from_events(ev_table) if not ev_table.empty else None
+    anchor_ref: BaselineAnchor | None = None
+    if not ev_table.empty:
+        try:
+            anchor_ref = BaselineAnchor.from_events(ev_table)
+        except ValueError:
+            anchor_ref = None
     baseline_ev_keys = (
         set(
             zip(
@@ -201,21 +427,71 @@ def validate_custom_analysis_dir(
         if subj is None:
             continue
         ev_id = str(row.event_id)
-        ph_low = str(getattr(row, "phase", "")).lower()
-        cond_low = str(getattr(row, "condition", "")).lower()
-        txt = f"{ph_low} {cond_low}"
         if (rec_id, ev_id) in baseline_ev_keys:
             subject_semantic_caps[subj].add("baseline")
-        elif any(k in txt for k in ("washout", "wash", "recovery")):
-            subject_semantic_caps[subj].add("washout")
-        elif any(k in txt for k in ("kcl", "viability", "high_k")):
-            subject_semantic_caps[subj].add("viability")
         else:
-            subject_semantic_caps[subj].add("treatment")
+            sem = _classify_semantic_stage(
+                str(getattr(row, "role", "")),
+                str(getattr(row, "phase", "")),
+                str(getattr(row, "condition", "")),
+            )
+            subject_semantic_caps[subj].add(sem)
+
+    # Check post-treatment leakage in disease rescue model audits if present
+    rescue_audit_path = out / "disease_rescue_model_audit.json"
+    if rescue_audit_path.is_file():
+        try:
+            audit_payload = json.loads(rescue_audit_path.read_text(encoding="utf-8"))
+            if int(audit_payload.get("intervention_rows_in_disease_axis_fit", 0)) != 0:
+                issues.append(
+                    _issue(
+                        "POST_TREATMENT_LEAKAGE_IN_DISEASE_AXIS",
+                        rescue_audit_path,
+                        f"disease_rescue_model_audit.json reports intervention_rows_in_disease_axis_fit="
+                        f"{audit_payload.get('intervention_rows_in_disease_axis_fit')} (must be 0).",
+                    )
+                )
+        except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+            issues.append(
+                _issue("UNREADABLE_MODEL_AUDIT", rescue_audit_path, f"Failed reading model audit: {exc}")
+            )
+    if manifest_extra.get("intervention_rows_in_disease_axis_fit") not in {None, 0}:
+        issues.append(
+            _issue(
+                "POST_TREATMENT_LEAKAGE_IN_DISEASE_AXIS",
+                manifest_path,
+                f"run_manifest.json reports intervention_rows_in_disease_axis_fit="
+                f"{manifest_extra.get('intervention_rows_in_disease_axis_fit')} (must be 0).",
+            )
+        )
 
     # 4. Inspect all output tables for pair consistency, pseudoreplication, protocol completeness, and grids
+    min_n_required = 6
+    if isinstance(manifest, dict):
+        cfg_block = manifest.get("config") or {}
+        if isinstance(cfg_block, dict) and cfg_block.get("minimum_n_for_test") is not None:
+            try:
+                min_n_required = max(4, int(cfg_block["minimum_n_for_test"]))
+            except (TypeError, ValueError):
+                min_n_required = 6
+
+    challenge_events_by_rec: dict[str, set[str]] = {}
+    for row in ev_table.itertuples(index=False):
+        role_low = str(getattr(row, "role", "")).strip().lower()
+        ph_low = str(getattr(row, "phase", "")).strip().lower()
+        cond_low = str(getattr(row, "condition", "")).strip().lower()
+        txt = f"{ph_low} {cond_low}"
+        if role_low in {"challenge_depolarizing", "viability_positive_control"} or _VIABILITY_WORD_RE.search(txt):
+            challenge_events_by_rec.setdefault(str(row.recording_id), set()).add(str(row.event_id))
+
+    pulse_subjects = {rec_to_subject[r] for r in pulse_recordings if r in rec_to_subject}
+    lfp_eligible_subjects = {rec_to_subject[r] for r in lfp_eligible_recordings if r in rec_to_subject}
+    challenge_subjects = {rec_to_subject[r] for r in challenge_events_by_rec if r in rec_to_subject}
+
     tables, stem_pairs = _discover_unique_tables(out)
-    csv_files = sorted(out.glob("*.csv"))
+    csv_files = sorted(
+        p for p in out.rglob("*.csv") if p.is_file() and not _is_hidden_relpath(p, out)
+    )
     if not tables:
         issues.append(
             _issue("NO_OUTPUT_TABLES", out, "No .parquet or .csv result tables found in output directory")
@@ -233,23 +509,40 @@ def validate_custom_analysis_dir(
                         f"{pq_path.name} ({len(df_pq)} rows) and {csv_path.name} ({len(df_csv)} rows) are out of sync.",
                     )
                 )
-        except Exception as exc:
+        except (OSError, ValueError, KeyError, RuntimeError, pd.errors.ParserError) as exc:
             issues.append(_issue("UNREADABLE_TABLE_PAIR", csv_path, f"Failed comparing Parquet/CSV pair: {exc}"))
 
     for tbl_path in tables:
         try:
             df = read_table(tbl_path)
-        except Exception as exc:
+        except (OSError, ValueError, KeyError, RuntimeError, pd.errors.ParserError) as exc:
             issues.append(_issue("UNREADABLE_TABLE", tbl_path, f"Failed to read table: {exc}"))
             continue
 
         cols = set(df.columns)
-        is_sparse_obs = bool(_SPARSE_OBSERVATION_COLUMNS & cols)
+        is_edge_table = _is_graph_edge_table(cols)
+        is_sparse_obs = bool(_SPARSE_OBSERVATION_COLUMNS & cols) or is_edge_table
+        is_evoked_table = ({"bin_center_ms", "in_stimulus_blank"} <= cols) or (
+            {"n_scheduled_pulses", "n_clean_pulses"} <= cols
+        )
+        is_challenge_kinetics_table = "challenge_event_id" in cols
+        is_lfp_table = ("output_class" in cols) or any(
+            c in {"median_psd", "total_band_power"} or c.endswith(("_power", "_relative"))
+            for c in cols
+        )
 
-        # 4a. Pseudoreplication check on any table with p_value / fdr_q_value
-        inf_present = sorted(_INFERENTIAL_COLUMNS & cols)
+        # 4a. Pseudoreplication & underpowered p-value checks on any inferential table
+        inf_present = _inferential_columns(cols)
         if inf_present:
-            leaked_entities = sorted(_PSEUDOREPLICATION_ENTITY_COLUMNS & cols)
+            leaked_entities = sorted(
+                (_PSEUDOREPLICATION_ENTITY_COLUMNS & cols)
+                | ({"source", "target"} if is_edge_table else set())
+                | (
+                    (_SUB_SUBJECT_SLICE_COLUMNS & cols)
+                    if engine_ref.inference_unit_type == "subject"
+                    else set()
+                )
+            )
             if leaked_entities:
                 issues.append(
                     _issue(
@@ -259,10 +552,217 @@ def validate_custom_analysis_dir(
                         f"entity column(s) {leaked_entities}. Aggregate to subject_id / inference_unit_id first.",
                     )
                 )
+            # Catch inferential tables whose tested replicate count exceeds total or within-stratum subjects
+            rep_cols_present = [c for c in _REPLICATE_COUNT_COLUMNS if c in cols]
+            for rc in rep_cols_present:
+                rc_vals = pd.to_numeric(df[rc], errors="coerce").dropna()
+                if not rc_vals.empty and float(rc_vals.max()) > float(len(expected_subjects)):
+                    issues.append(
+                        _issue(
+                            "PSEUDOREPLICATION_VIOLATION",
+                            tbl_path,
+                            f"Inferential table reports {rc}={int(rc_vals.max())}, exceeding total declared "
+                            f"biological replicates ({len(expected_subjects)}) in recordings.csv.",
+                        )
+                    )
+                # Within-stratum upper bound check (catches e.g. n_pairs=12 inside a 4-animal sub-arm)
+                if not df.empty:
+                    single_stratum_rc = rc in {
+                        "n_pairs",
+                        "n_subjects",
+                        "n_animals",
+                        "n_donors",
+                        "n_replicates",
+                        "n_experimental_units",
+                        "n_paired_subjects",
+                        "n_obs",
+                        "n",
+                    }
+                    is_two_group_row = bool(
+                        {"group_a", "group_b"} & cols or {"reference_group", "comparison_group"} & cols
+                    )
+                    stratum_violations: list[str] = []
+                    for _, row_s in df.iterrows():
+                        obs_n = pd.to_numeric(pd.Series([row_s[rc]]), errors="coerce").iloc[0]
+                        if not np.isfinite(obs_n):
+                            continue
+                        g_v = str(row_s["group"]).strip() if "group" in cols and pd.notna(row_s["group"]) else ""
+                        a_v = (
+                            str(row_s["treatment_arm"]).strip()
+                            if "treatment_arm" in cols and pd.notna(row_s["treatment_arm"])
+                            else ""
+                        )
+                        v_v = (
+                            str(row_s["vehicle_arm"]).strip()
+                            if "vehicle_arm" in cols and pd.notna(row_s["vehicle_arm"])
+                            else ""
+                        )
+                        ceil_n: int | None = None
+                        ceil_label = ""
+                        if rc == "n_treatment_subjects" and a_v:
+                            if g_v and (g_v, a_v) in subjects_by_group_arm:
+                                ceil_n = len(subjects_by_group_arm[(g_v, a_v)])
+                                ceil_label = f"group={g_v},treatment_arm={a_v}"
+                            elif a_v in subjects_by_arm:
+                                ceil_n = len(subjects_by_arm[a_v])
+                                ceil_label = f"treatment_arm={a_v}"
+                        elif rc == "n_vehicle_subjects" and v_v:
+                            if g_v and (g_v, v_v) in subjects_by_group_arm:
+                                ceil_n = len(subjects_by_group_arm[(g_v, v_v)])
+                                ceil_label = f"group={g_v},vehicle_arm={v_v}"
+                            elif v_v in subjects_by_arm:
+                                ceil_n = len(subjects_by_arm[v_v])
+                                ceil_label = f"vehicle_arm={v_v}"
+                        elif rc in {"n_group_a", "n_first", "n_reference_subjects"} and is_two_group_row:
+                            ga_col = "group_a" if "group_a" in cols else ("reference_group" if "reference_group" in cols else None)
+                            ga_v = str(row_s[ga_col]).strip() if ga_col and pd.notna(row_s[ga_col]) else ""
+                            if ga_v and ga_v in subjects_by_group:
+                                ceil_n = len(subjects_by_group[ga_v])
+                                ceil_label = f"{ga_col}={ga_v}"
+                        elif rc in {"n_group_b", "n_second", "n_comparison_subjects"} and is_two_group_row:
+                            gb_col = "group_b" if "group_b" in cols else ("comparison_group" if "comparison_group" in cols else None)
+                            gb_v = str(row_s[gb_col]).strip() if gb_col and pd.notna(row_s[gb_col]) else ""
+                            if gb_v and gb_v in subjects_by_group:
+                                ceil_n = len(subjects_by_group[gb_v])
+                                ceil_label = f"{gb_col}={gb_v}"
+                        elif single_stratum_rc and "vehicle_arm" not in cols:
+                            if g_v and a_v and (g_v, a_v) in subjects_by_group_arm:
+                                ceil_n = len(subjects_by_group_arm[(g_v, a_v)])
+                                ceil_label = f"group={g_v},treatment_arm={a_v}"
+                            elif a_v and a_v in subjects_by_arm:
+                                ceil_n = len(subjects_by_arm[a_v])
+                                ceil_label = f"treatment_arm={a_v}"
+                            elif g_v and not is_two_group_row and g_v in subjects_by_group:
+                                ceil_n = len(subjects_by_group[g_v])
+                                ceil_label = f"group={g_v}"
+                            elif is_two_group_row:
+                                ga_col = "group_a" if "group_a" in cols else ("reference_group" if "reference_group" in cols else None)
+                                gb_col = "group_b" if "group_b" in cols else ("comparison_group" if "comparison_group" in cols else None)
+                                ga_v = str(row_s[ga_col]).strip() if ga_col and pd.notna(row_s[ga_col]) else ""
+                                gb_v = str(row_s[gb_col]).strip() if gb_col and pd.notna(row_s[gb_col]) else ""
+                                if ga_v in subjects_by_group and gb_v in subjects_by_group:
+                                    ceil_n = len(subjects_by_group[ga_v] | subjects_by_group[gb_v])
+                                    ceil_label = f"{ga_v}+{gb_v}"
+                        if ceil_n is not None and float(obs_n) > float(ceil_n):
+                            stratum_violations.append(f"{rc}={int(obs_n)} > {ceil_n} ({ceil_label})")
+                    if stratum_violations:
+                        issues.append(
+                            _issue(
+                                "PSEUDOREPLICATION_VIOLATION",
+                                tbl_path,
+                                f"Inferential table exceeds within-stratum biological replicate count(s): "
+                                f"{', '.join(stratum_violations[:5])}.",
+                            )
+                        )
+            # Catch finite p/q-values without replicate count columns, all-NaN counts, OR below minimum_n_for_test
+            if not df.empty:
+                any_finite_inf = pd.Series(False, index=df.index)
+                for ic in inf_present:
+                    any_finite_inf |= pd.to_numeric(df[ic], errors="coerce").notna()
+                if any_finite_inf.any():
+                    if not rep_cols_present:
+                        issues.append(
+                            _issue(
+                                "MISSING_REPLICATE_COUNT_ON_INFERENTIAL_TABLE",
+                                tbl_path,
+                                f"Inferential table reports finite p/q-values ({inf_present}) without any "
+                                f"biological replicate count column (e.g. n_pairs, n_subjects).",
+                            )
+                        )
+                    else:
+                        finite_rows = df.loc[any_finite_inf]
+                        has_any_finite_rc = pd.Series(False, index=finite_rows.index)
+                        for rc in rep_cols_present:
+                            has_any_finite_rc |= pd.to_numeric(finite_rows[rc], errors="coerce").notna()
+                        if (~has_any_finite_rc).any():
+                            issues.append(
+                                _issue(
+                                    "MISSING_REPLICATE_COUNT_ON_INFERENTIAL_TABLE",
+                                    tbl_path,
+                                    f"Inferential table emits finite p/q-values ({inf_present}) on "
+                                    f"{int((~has_any_finite_rc).sum())} row(s) where all replicate count column(s) "
+                                    f"{rep_cols_present} are NaN/missing.",
+                                )
+                            )
+                        two_arm_pairs = (
+                            ("n_vehicle_subjects", "n_treatment_subjects"),
+                            ("n_group_a", "n_group_b"),
+                            ("n_first", "n_second"),
+                            ("n_reference_subjects", "n_comparison_subjects"),
+                        )
+                        paired_rc_cols = [
+                            c for c in ("n_pairs", "n_paired_subjects") if c in cols
+                        ]
+                        for col_a, col_b in two_arm_pairs:
+                            if col_a in cols and col_b in cols:
+                                a_na = pd.to_numeric(finite_rows[col_a], errors="coerce").isna()
+                                b_na = pd.to_numeric(finite_rows[col_b], errors="coerce").isna()
+                                pair_missing = a_na | b_na
+                                if paired_rc_cols:
+                                    both_na = a_na & b_na
+                                    has_paired_rc = pd.Series(False, index=finite_rows.index)
+                                    for pc in paired_rc_cols:
+                                        has_paired_rc |= pd.to_numeric(
+                                            finite_rows[pc], errors="coerce"
+                                        ).notna()
+                                    pair_missing = pair_missing & ~(both_na & has_paired_rc)
+                                if pair_missing.any():
+                                    issues.append(
+                                        _issue(
+                                            "MISSING_REPLICATE_COUNT_ON_INFERENTIAL_TABLE",
+                                            tbl_path,
+                                            f"Inferential table emits finite p/q-values ({inf_present}) on "
+                                            f"{int(pair_missing.sum())} row(s) where two-arm replicate count pair "
+                                            f"({col_a}, {col_b}) has NaN/missing value(s).",
+                                        )
+                                    )
+                        underpowered_cols: list[str] = []
+                        for rc in rep_cols_present:
+                            sub_rows = finite_rows
+                            if rc == "n_paired_subjects" and len(rep_cols_present) > 1:
+                                if "test_status" in finite_rows.columns:
+                                    status_s = finite_rows["test_status"].astype(str)
+                                    is_pure_paired = (
+                                        status_s.str.contains(r"wilcoxon|(?:^|[^a-z])paired(?:[^a-z]|$)", case=False, na=False, regex=True)
+                                        & ~status_s.str.contains(r"unpaired|partially_paired", case=False, na=False, regex=True)
+                                    )
+                                    sub_rows = finite_rows.loc[is_pure_paired]
+                                else:
+                                    sub_rows = finite_rows.loc[
+                                        pd.to_numeric(finite_rows[rc], errors="coerce").fillna(0) > 0
+                                    ]
+                            vals = pd.to_numeric(sub_rows[rc], errors="coerce").dropna()
+                            if not vals.empty and float(vals.min()) < float(min_n_required):
+                                underpowered_cols.append(f"{rc}={int(vals.min())}")
+                        if underpowered_cols:
+                            issues.append(
+                                _issue(
+                                    "UNDERPOWERED_PVALUE_REPORTED",
+                                    tbl_path,
+                                    f"Inferential table emits finite p/q-values ({inf_present}) with replicate count "
+                                    f"below minimum_n_for_test={min_n_required}: {', '.join(underpowered_cols)}.",
+                                )
+                            )
 
         # 4b. Subject-level table checks: no duplicate rows + complete subjects & expected stages
-        if {"inference_unit_id", "analysis_label"} <= cols and not (_PSEUDOREPLICATION_ENTITY_COLUMNS & cols) and not inf_present:
-            extra_keys = [c for c in ("group", "treatment_arm") if c in cols]
+        sub_entity_present = bool(_PSEUDOREPLICATION_ENTITY_COLUMNS & cols) or is_edge_table
+        if {"inference_unit_id", "analysis_label"} <= cols and not sub_entity_present and not inf_present:
+            stratum_candidates = (
+                "group",
+                "treatment_arm",
+                "waveform_cluster",
+                "hier_leaf",
+                "baseline_activity_cluster",
+                "activity_pattern",
+                "phenotype",
+                "view",
+                "band",
+                "phase_band",
+                "amp_band",
+                "distance_bin",
+                "stratum",
+            )
+            extra_keys = [c for c in stratum_candidates if c in cols]
             key_cols = ["inference_unit_id", "analysis_label", *extra_keys]
             if df.duplicated(key_cols).any():
                 issues.append(
@@ -273,7 +773,28 @@ def validate_custom_analysis_dir(
                     )
                 )
             obs_subjects = set(df["inference_unit_id"].astype(str))
-            missing_subj = sorted(expected_subjects - obs_subjects)
+            if is_challenge_kinetics_table and challenge_subjects:
+                exp_subjects_for_tbl = challenge_subjects
+            elif is_evoked_table and pulse_subjects:
+                exp_subjects_for_tbl = pulse_subjects
+            elif is_lfp_table and lfp_eligible_subjects:
+                exp_subjects_for_tbl = lfp_eligible_subjects
+            else:
+                exp_subjects_for_tbl = expected_subjects
+                if (
+                    nonempty_unit_subjects
+                    and zero_unit_subjects
+                    and not (zero_unit_subjects & declared_pair_subjects)
+                    and (
+                        "n_entities_aggregated" in cols
+                        or (
+                            obs_subjects <= nonempty_unit_subjects
+                            and (exp_subjects_for_tbl - obs_subjects) <= zero_unit_subjects
+                        )
+                    )
+                ):
+                    exp_subjects_for_tbl = exp_subjects_for_tbl & nonempty_unit_subjects
+            missing_subj = sorted(exp_subjects_for_tbl - obs_subjects)
             if missing_subj:
                 issues.append(
                     _issue(
@@ -321,33 +842,50 @@ def validate_custom_analysis_dir(
                 raw_decl_pairs = manifest_extra.get("expected_subject_stage_pairs")
                 if isinstance(raw_decl_pairs, dict):
                     for s_key, labs in raw_decl_pairs.items():
-                        if isinstance(labs, (list, tuple, set)):
+                        s_norm = str(s_key).strip()
+                        if s_norm in exp_subjects_for_tbl and isinstance(labs, (list, tuple, set)):
                             for lab in labs:
-                                expected_pairs.add((str(s_key).strip(), str(lab).strip()))
+                                expected_pairs.add((s_norm, str(lab).strip()))
+                    # Cross-check declared pairs against bundle protocol capabilities so a
+                    # self-attested manifest cannot hide dropped baseline/post-treatment rows.
+                    if all_proto_phases and len(target_labels) >= 2:
+                        for subj in exp_subjects_for_tbl:
+                            caps = subject_semantic_caps.get(subj, set())
+                            subj_decl_sems = {
+                                _classify_semantic_stage("", lab)
+                                for s_k, lab in expected_pairs
+                                if s_k == subj
+                            }
+                            for req_sem in ("baseline", "drug"):
+                                if req_sem in caps and req_sem not in subj_decl_sems:
+                                    matching_targets = [
+                                        t for t in target_labels if _classify_semantic_stage("", t) == req_sem
+                                    ]
+                                    if len(matching_targets) == 1:
+                                        expected_pairs.add((subj, matching_targets[0]))
                 elif all_proto_phases and obs_labels <= all_proto_phases and target_labels <= all_proto_phases:
-                    for subj, phs in protocol_phases_by_subject.items():
-                        for ph in phs:
+                    for subj in exp_subjects_for_tbl:
+                        for ph in protocol_phases_by_subject.get(subj, set()):
                             expected_pairs.add((subj, ph))
+                elif all_proto_phases and (obs_labels - {"baseline"}) <= all_proto_phases and (target_labels - {"baseline"}) <= all_proto_phases:
+                    # Mixed canonical "baseline" + arm-specific raw protocol phases (e.g. spatial_distance_coupling)
+                    for subj in exp_subjects_for_tbl:
+                        if "baseline" in target_labels and "baseline" in subject_semantic_caps.get(subj, set()):
+                            expected_pairs.add((subj, "baseline"))
+                        for ph in protocol_phases_by_subject.get(subj, set()):
+                            if ph in target_labels:
+                                expected_pairs.add((subj, ph))
                 elif len(target_labels) >= 2:
-                    for subj, caps in subject_semantic_caps.items():
+                    for subj in exp_subjects_for_tbl:
+                        caps = subject_semantic_caps.get(subj, set())
                         for lab in target_labels:
-                            lab_low = lab.lower()
-                            if lab_low == "baseline":
-                                if "baseline" in caps:
-                                    expected_pairs.add((subj, lab))
-                            elif any(k in lab_low for k in ("washout", "wash", "recovery")):
-                                if "washout" in caps:
-                                    expected_pairs.add((subj, lab))
-                            elif any(k in lab_low for k in ("kcl", "viability", "high_k")):
-                                if "viability" in caps:
-                                    expected_pairs.add((subj, lab))
-                            else:
-                                if "treatment" in caps:
-                                    expected_pairs.add((subj, lab))
+                            sem = _classify_semantic_stage("", lab)
+                            if sem in caps:
+                                expected_pairs.add((subj, lab))
 
                 missing_pairs = sorted(expected_pairs - obs_pairs)
                 if missing_pairs:
-                    preview = ", ".join(f"({s}, {l})" for s, l in missing_pairs[:8])
+                    preview = ", ".join(f"({subj}, {lbl})" for subj, lbl in missing_pairs[:8])
                     suffix = f" (+{len(missing_pairs) - 8} more)" if len(missing_pairs) > 8 else ""
                     issues.append(
                         _issue(
@@ -361,7 +899,17 @@ def validate_custom_analysis_dir(
         # 4c. Recording-level completeness on any non-sparse table carrying `recording_id`
         if "recording_id" in cols and not is_sparse_obs and not inf_present:
             obs_recs = set(df["recording_id"].astype(str))
-            missing_recs = sorted(expected_recordings - obs_recs)
+            if is_challenge_kinetics_table and challenge_events_by_rec:
+                exp_recs_for_tbl = set(challenge_events_by_rec.keys())
+            elif is_evoked_table and pulse_recordings:
+                exp_recs_for_tbl = pulse_recordings
+            elif is_lfp_table and lfp_eligible_recordings:
+                exp_recs_for_tbl = lfp_eligible_recordings
+            else:
+                exp_recs_for_tbl = expected_recordings
+            if "unit_id" in cols and nonempty_unit_recordings:
+                exp_recs_for_tbl = exp_recs_for_tbl & nonempty_unit_recordings
+            missing_recs = sorted(exp_recs_for_tbl - obs_recs)
             if missing_recs:
                 issues.append(
                     _issue(
@@ -373,14 +921,37 @@ def validate_custom_analysis_dir(
 
         # 4d. Protocol window completeness on any non-sparse `(recording_id, event_id/window_id)` table
         win_cols = [c for c in _GRID_WINDOW_COLUMNS if c in cols]
-        if "recording_id" in cols and win_cols and not is_sparse_obs and not inf_present:
+        if "recording_id" in cols and win_cols and not is_sparse_obs and not inf_present and not is_evoked_table:
             win_col = win_cols[0]
             is_sliding_table = ("parent_event_id" in cols) or ("bin_rank" in cols) or (win_col == "window_id")
             for rec_id, rec_grp in df.groupby(df["recording_id"].astype(str), sort=False):
                 if rec_id not in expected_recordings:
                     continue
                 obs_windows = set(rec_grp[win_col].astype(str))
-                if is_sliding_table:
+                if is_challenge_kinetics_table:
+                    if declared_sliding_by_rec is not None and rec_id in declared_sliding_by_rec:
+                        missing_sw = sorted(declared_sliding_by_rec[rec_id] - obs_windows)
+                        if missing_sw:
+                            issues.append(
+                                _issue(
+                                    "MISSING_DECLARED_WINDOWS",
+                                    tbl_path,
+                                    f"Recording {rec_id!r} is missing {len(missing_sw)} declared challenge window(s): {missing_sw[:5]}",
+                                )
+                            )
+                    expected_ch_evs = challenge_events_by_rec.get(rec_id, set())
+                    if expected_ch_evs:
+                        obs_ch_evs = set(rec_grp["challenge_event_id"].astype(str))
+                        missing_ch = sorted(expected_ch_evs - obs_ch_evs)
+                        if missing_ch:
+                            issues.append(
+                                _issue(
+                                    "MISSING_PROTOCOL_WINDOWS",
+                                    tbl_path,
+                                    f"Recording {rec_id!r} dropped challenge event_id(s) {missing_ch} in challenge kinetics table.",
+                                )
+                            )
+                elif is_sliding_table:
                     if declared_sliding_by_rec is None or rec_id not in declared_sliding_by_rec:
                         issues.append(
                             _issue(
@@ -459,10 +1030,127 @@ def validate_custom_analysis_dir(
                             )
                         )
 
-        # 4e. Entity x Window rate table invariants (valid_duration_s + complete 0-Hz grid)
-        rate_cols = [c for c in _RATE_COLUMNS if c in cols]
+        # 4e. Event- and sliding-window ExposureClock valid_duration_s checks
+        is_sliding_like = ("parent_event_id" in cols) or ("bin_rank" in cols) or ("window_id" in cols)
+        is_channel_local = ("channel_id" in cols) or ("electrode_id" in cols)
+        if (
+            {"recording_id", "event_id", "valid_duration_s"} <= cols
+            and not is_sliding_like
+            and not is_evoked_table
+            and not is_challenge_kinetics_table
+            and not is_sparse_obs
+            and not inf_present
+            and expected_event_valid_dur
+        ):
+            v_num = pd.to_numeric(df["valid_duration_s"], errors="coerce")
+            n_unmasked = 0
+            for r_id_val, e_id_val, obs_vd in zip(
+                df["recording_id"].astype(str), df["event_id"].astype(str), v_num
+            ):
+                exp_vd = expected_event_valid_dur.get((r_id_val, e_id_val))
+                if exp_vd is None or not np.isfinite(obs_vd):
+                    continue
+                tol = max(0.25, 0.02 * max(exp_vd, 1.0))
+                if is_channel_local:
+                    # Any individual retained channel's valid duration lies in [D_union(G), D_shared].
+                    exp_shared = expected_event_shared_valid_dur.get((r_id_val, e_id_val), exp_vd)
+                    tol_hi = max(0.25, 0.02 * max(exp_shared, 1.0))
+                    mismatch = (float(obs_vd) < exp_vd - tol) or (float(obs_vd) > exp_shared + tol_hi)
+                else:
+                    mismatch = abs(float(obs_vd) - exp_vd) > tol
+                if mismatch:
+                    n_unmasked += 1
+            if n_unmasked > 0:
+                issues.append(
+                    _issue(
+                        "UNMASKED_VALID_DURATION_DENOMINATOR",
+                        tbl_path,
+                        f"{n_unmasked} row(s) report valid_duration_s inconsistent with the mask-exact ExposureClock "
+                        "clean duration (possible unmasked stop_s - start_s or over-masked demoted-channel denominator).",
+                    )
+                )
+        elif (
+            is_sliding_like
+            and {"recording_id", "start_s", "stop_s", "valid_duration_s"} <= cols
+            and not is_evoked_table
+            and not is_sparse_obs
+            and not inf_present
+            and clocks_by_rec
+        ):
+            dedup_wins = df[["recording_id", "start_s", "stop_s", "valid_duration_s"]].drop_duplicates()
+            n_unmasked_sw = 0
+            for w_row in dedup_wins.itertuples(index=False):
+                clk = clocks_by_rec.get(str(w_row.recording_id))
+                if clk is None:
+                    continue
+                s0 = float(w_row.start_s)
+                s1 = float(w_row.stop_s)
+                obs_vd = float(w_row.valid_duration_s)
+                if not (np.isfinite(s0) and np.isfinite(s1) and np.isfinite(obs_vd)):
+                    continue
+                exp_vd = float(clk.valid_duration(s0, s1))
+                tol = max(0.25, 0.02 * max(exp_vd, 1.0))
+                if is_channel_local:
+                    s_clk = shared_clocks_by_rec.get(str(w_row.recording_id))
+                    exp_shared = float(s_clk.valid_duration(s0, s1)) if s_clk is not None else exp_vd
+                    tol_hi = max(0.25, 0.02 * max(exp_shared, 1.0))
+                    mismatch = (obs_vd < exp_vd - tol) or (obs_vd > exp_shared + tol_hi)
+                else:
+                    mismatch = abs(obs_vd - exp_vd) > tol
+                if mismatch:
+                    n_unmasked_sw += 1
+            if n_unmasked_sw > 0:
+                issues.append(
+                    _issue(
+                        "UNMASKED_VALID_DURATION_DENOMINATOR",
+                        tbl_path,
+                        f"{n_unmasked_sw} sliding window(s) report valid_duration_s inconsistent with ExposureClock "
+                        "mask-exact clean duration for [start_s, stop_s].",
+                    )
+                )
+
+        # 4e2. Check baseline `_within_entity_scaled <= 1.0 + 1e-6` on non-sliding event tables (zero post-drug scaling leakage)
+        scaled_cols = [c for c in cols if c.endswith("_within_entity_scaled")]
+        if (
+            scaled_cols
+            and {"recording_id", "event_id"} <= cols
+            and not is_sliding_like
+            and not is_sparse_obs
+            and not inf_present
+            and baseline_ev_keys
+        ):
+            is_base_row = pd.Series(
+                [
+                    (str(r), str(e)) in baseline_ev_keys
+                    for r, e in zip(df["recording_id"], df["event_id"])
+                ],
+                index=df.index,
+            )
+            if is_base_row.any():
+                for sc in scaled_cols:
+                    b_vals = pd.to_numeric(df.loc[is_base_row, sc], errors="coerce").dropna()
+                    if not b_vals.empty and float(b_vals.max()) > 1.0 + 1e-6:
+                        issues.append(
+                            _issue(
+                                "BASELINE_SCALING_POST_LEAKAGE",
+                                tbl_path,
+                                f"Column {sc!r} exceeds 1.0 on verified baseline rows (max={float(b_vals.max()):.4f}); "
+                                "within-entity scaling denominator must be fitted strictly on baseline rows.",
+                            )
+                        )
+
+        # 4f. Entity x Window rate table invariants + decoupled rectangular grid & curated roster checks
+        rate_cols = sorted(c for c in cols if c in _RATE_COLUMNS or _RATE_COL_RE.search(c))
         ent_cols = [c for c in _GRID_ENTITY_COLUMNS if c in cols]
-        if "recording_id" in cols and rate_cols and ent_cols and win_cols:
+        if (
+            "recording_id" in cols
+            and rate_cols
+            and ent_cols
+            and win_cols
+            and not is_evoked_table
+            and not is_sparse_obs
+            and not inf_present
+        ):
             ent_col = ent_cols[0]
             win_col = win_cols[0]
             if "valid_duration_s" not in cols:
@@ -486,7 +1174,50 @@ def validate_custom_analysis_dir(
                                 f"Column {rc!r} reports finite values where valid_duration_s <= 0 (must be NaN).",
                             )
                         )
+                # Require n_spikes and verify firing-rate arithmetic on unaggregated entity rate tables
+                is_unaggregated_unit_rate = (
+                    "firing_rate_hz" in cols
+                    and "n_entities_aggregated" not in cols
+                    and "inference_unit_id" not in cols
+                )
+                if is_unaggregated_unit_rate and "n_spikes" not in cols:
+                    issues.append(
+                        _issue(
+                            "MISSING_SPIKE_COUNTS_FOR_RATE_AUDIT",
+                            tbl_path,
+                            f"Unaggregated entity-window firing_rate_hz table at ({ent_col}, {win_col}) "
+                            "granularity must retain 'n_spikes' for arithmetic verification.",
+                        )
+                    )
+                if is_unaggregated_unit_rate and {"n_spikes", "valid_duration_s", "firing_rate_hz"} <= cols:
+                    n_sp = pd.to_numeric(df["n_spikes"], errors="coerce").to_numpy(float)
+                    v_dur = val_dur.to_numpy(float)
+                    fr = pd.to_numeric(df["firing_rate_hz"], errors="coerce").to_numpy(float)
+                    check_mask = np.isfinite(n_sp) & np.isfinite(v_dur) & (v_dur > 0.0) & np.isfinite(fr)
+                    if np.any(check_mask):
+                        expected_fr = n_sp[check_mask] / v_dur[check_mask]
+                        bad_arith = ~np.isclose(fr[check_mask], expected_fr, rtol=1e-2, atol=1e-4)
+                        if np.any(bad_arith):
+                            n_bad = int(np.count_nonzero(bad_arith))
+                            issues.append(
+                                _issue(
+                                    "FIRING_RATE_ARITHMETIC_MISMATCH",
+                                    tbl_path,
+                                    f"{n_bad} row(s) violate firing_rate_hz == n_spikes / valid_duration_s "
+                                    "(possible unmasked duration denominator or stale rate calculation).",
+                                )
+                            )
 
+        if (
+            "recording_id" in cols
+            and ent_cols
+            and win_cols
+            and not is_evoked_table
+            and not is_sparse_obs
+            and not inf_present
+        ):
+            ent_col = ent_cols[0]
+            win_col = win_cols[0]
             for rec_id, rec_grp in df.groupby(df["recording_id"].astype(str), sort=False):
                 obs_entities = set(rec_grp[ent_col].astype(str))
                 obs_windows = set(rec_grp[win_col].astype(str))
@@ -514,29 +1245,52 @@ def validate_custom_analysis_dir(
                             )
                         )
 
-    # 5. Check figure files and paired CSV source data
-    fig_dir = out / "figures"
-    fig_files = (
-        sorted(
-            p
-            for p in fig_dir.iterdir()
-            if p.is_file() and p.suffix.lower() in {".svg", ".png", ".pdf"}
-        )
-        if fig_dir.is_dir()
-        else []
+        # Reject any uncurated/MUA/noise/excluded unit_id leaking into per-unit tables
+        if "recording_id" in cols and "unit_id" in cols and not is_sparse_obs and not inf_present:
+            for rec_id, rec_grp in df.groupby(df["recording_id"].astype(str), sort=False):
+                if rec_id not in expected_units_by_rec:
+                    continue
+                obs_units = set(rec_grp["unit_id"].astype(str))
+                extra_units = sorted(obs_units - expected_units_by_rec[rec_id])
+                if extra_units:
+                    issues.append(
+                        _issue(
+                            "UNCURATED_OR_EXCLUDED_UNITS_PRESENT",
+                            tbl_path,
+                            f"Recording {rec_id!r} includes non-curated/excluded unit(s) {extra_units[:10]} "
+                            f"outside approved tiers {list(resolved_tiers)} in {tbl_path.name}.",
+                        )
+                    )
+
+    # 5. Check figure files (recursively across output_dir) and paired CSV source data
+    fig_files = sorted(
+        p
+        for p in out.rglob("*")
+        if p.is_file()
+        and not _is_hidden_relpath(p, out)
+        and p.suffix.lower() in {".svg", ".png", ".pdf"}
     )
     for fig_path in fig_files:
         if fig_path.stat().st_size == 0:
             issues.append(_issue("EMPTY_FIGURE_FILE", fig_path, f"Figure file is empty (0 bytes): {fig_path.name}"))
 
     if fig_files:
-        nonempty_csvs = [p for p in csv_files if p.stat().st_size > 0]
+        nonempty_csvs: list[Path] = []
+        for p in csv_files:
+            if p.stat().st_size == 0:
+                continue
+            try:
+                row_count = len(read_table(p))
+            except (OSError, ValueError, KeyError, RuntimeError, pd.errors.ParserError):
+                row_count = 0
+            if row_count >= 1:
+                nonempty_csvs.append(p)
         if not nonempty_csvs:
             issues.append(
                 _issue(
                     "MISSING_SOURCE_DATA_CSV",
                     out,
-                    "Figures were generated in figures/, but no non-empty .csv source-data tables exist alongside them.",
+                    "Figures were generated in figures/, but no .csv source-data table with >= 1 data row exists alongside them.",
                 )
             )
 
@@ -549,10 +1303,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("output_dir", help="Custom downstream analysis output directory to validate")
     parser.add_argument("--bundle", required=True, help="Path to locked project derivatives/ directory")
+    parser.add_argument(
+        "--quality-tiers",
+        default=None,
+        help="Optional comma-separated quality tiers overriding manifest config (default: read from run_manifest.json or SUA_strict,SUA_lenient).",
+    )
     parser.add_argument("--json", action="store_true", help="Emit validation report as JSON")
     args = parser.parse_args(argv)
 
-    ok, issues = validate_custom_analysis_dir(args.output_dir, args.bundle)
+    cli_tiers = (
+        tuple(t.strip() for t in str(args.quality_tiers).split(",") if t.strip())
+        if args.quality_tiers
+        else None
+    )
+    ok, issues = validate_custom_analysis_dir(
+        args.output_dir, args.bundle, quality_tiers=cli_tiers
+    )
     payload: dict[str, Any] = {
         "valid": ok,
         "output_dir": str(Path(args.output_dir).expanduser().resolve()),

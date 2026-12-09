@@ -12,7 +12,7 @@ Default saturation masks pad `[-10 ms, +20 ms]` and merge gaps `<=50 ms`. On ele
    - External TTL CSV (`pulse_time_s`).
 2. `scan-artifacts --pulses ...` automatically marks `[t_pulse - 1 ms, t_pulse + 5 ms]` as `known_stimulus_pulse` (exempting it from `bad_intervals`).
 3. `prepare --pulses ...` bridges `[-0.2 ms, +1.5 ms]` (configurable per pulse via `blank_before_ms` / `blank_after_ms`) with smooth raised-cosine ramp interpolation **before** zero-phase filtering.
-4. For `stim_type == "optogenetic"`, run `audit_optogenetic_becquerel_artifact()` to flag illuminated electrodes exhibiting zero-lag photoelectric voltage steps.
+4. For `stim_type == "optogenetic"`, `mea scan-artifacts --pulses ...` automatically invokes `audit_optogenetic_becquerel_artifact()` (zero-fork, built into the upstream stage) and writes `artifacts/optogenetic_becquerel_audit.parquet` flagging illuminated electrodes exhibiting zero-lag photoelectric voltage steps.
 
 ### Downstream Estimands (`EvokedResponseExtractor`)
 - **Direct axonal / opsin activation (`2–8 ms`)**: Short latency, low jitter (`IQR < 0.5–1.0 ms`), resistant to glutamatergic/GABAergic synaptic blockers (`CNQX + APV + Bicuculline`), abolished by `TTX`.

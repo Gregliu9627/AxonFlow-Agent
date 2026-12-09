@@ -20,12 +20,12 @@ from __future__ import annotations
 
 import argparse
 import json
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 import numpy as np
 import pandas as pd
-
 from maxone_mea.contracts import read_table
 from maxone_mea.downstream import (
     BaselineAnchor,
@@ -37,6 +37,8 @@ from maxone_mea.downstream import (
 )
 from maxone_mea.network import compute_sttc_edges
 from maxone_mea.provenance import write_run_manifest
+from scipy.optimize import curve_fit
+from scipy.stats import theilslopes
 
 
 def _write_pair(out_dir: Path, stem: str, df: pd.DataFrame) -> None:
@@ -49,74 +51,194 @@ def _resolve_unit_coordinates_um(
     rec_id: str,
     units_df: pd.DataFrame,
 ) -> pd.DataFrame:
-    """Resolve `(unit_id, x_um, y_um)` from curated metrics, waveform features, or channel_qc."""
-    u = units_df[["unit_id"]].copy()
-    u["unit_id"] = u["unit_id"].astype(str)
+    """Resolve `(unit_id, x_um, y_um)` sequentially across metrics, waveform features, and channel_qc."""
+    resolved = pd.DataFrame({"unit_id": units_df["unit_id"].astype(str).drop_duplicates().to_numpy()})
+    resolved["x_um"] = np.nan
+    resolved["y_um"] = np.nan
+    coord_pairs = (
+        ("x_um", "y_um"),
+        ("unit_x_um", "unit_y_um"),
+        ("main_channel_x_um", "main_channel_y_um"),
+        ("x", "y"),
+    )
 
-    for x_col, y_col in (("x_um", "y_um"), ("unit_x_um", "unit_y_um"), ("x", "y")):
-        if x_col in units_df.columns and y_col in units_df.columns:
-            coords = pd.DataFrame(
+    def _fill_from_frame(src: pd.DataFrame) -> None:
+        if src is None or src.empty or "unit_id" not in src.columns:
+            return
+        for x_col, y_col in coord_pairs:
+            if resolved[["x_um", "y_um"]].notna().all().all():
+                return
+            if x_col not in src.columns or y_col not in src.columns:
+                continue
+            cand = pd.DataFrame(
                 {
-                    "unit_id": units_df["unit_id"].astype(str),
-                    "x_um": pd.to_numeric(units_df[x_col], errors="coerce"),
-                    "y_um": pd.to_numeric(units_df[y_col], errors="coerce"),
+                    "unit_id": src["unit_id"].astype(str),
+                    "_cx": pd.to_numeric(src[x_col], errors="coerce"),
+                    "_cy": pd.to_numeric(src[y_col], errors="coerce"),
                 }
-            )
-            if coords[["x_um", "y_um"]].notna().any().all():
-                return coords.drop_duplicates("unit_id")
+            ).dropna(subset=["_cx", "_cy"]).drop_duplicates("unit_id")
+            if cand.empty:
+                continue
+            merged = resolved.merge(cand, on="unit_id", how="left")
+            missing = resolved["x_um"].isna() | resolved["y_um"].isna()
+            can_fill = missing & merged["_cx"].notna() & merged["_cy"].notna()
+            if can_fill.any():
+                resolved.loc[can_fill, "x_um"] = merged.loc[can_fill, "_cx"].to_numpy(float)
+                resolved.loc[can_fill, "y_um"] = merged.loc[can_fill, "_cy"].to_numpy(float)
 
-    wf_info = bundle.entry(rec_id).get("artifacts", {}).get("waveform_features")
-    if wf_info:
-        wf_path = bundle.derivatives / str(wf_info["relpath"])
-        if wf_path.is_file():
-            wf = read_table(wf_path)
-            wf["unit_id"] = wf["unit_id"].astype(str)
-            for x_col, y_col in (("x_um", "y_um"), ("unit_x_um", "unit_y_um"), ("x", "y")):
-                if x_col in wf.columns and y_col in wf.columns:
-                    merged = u.merge(
-                        wf[["unit_id", x_col, y_col]].drop_duplicates("unit_id"),
-                        on="unit_id",
-                        how="left",
-                    )
-                    return pd.DataFrame(
-                        {
-                            "unit_id": merged["unit_id"],
-                            "x_um": pd.to_numeric(merged[x_col], errors="coerce"),
-                            "y_um": pd.to_numeric(merged[y_col], errors="coerce"),
-                        }
-                    )
+    _fill_from_frame(units_df)
 
-    qc = bundle.channel_qc(rec_id).copy()
-    if {"channel_id", "x_um", "y_um"} <= set(qc.columns):
-        qc["channel_id"] = qc["channel_id"].astype(str)
-        for ch_col in ("extremum_channel_id", "main_channel_id", "channel_id"):
-            if ch_col in units_df.columns:
-                tmp = pd.DataFrame(
-                    {
-                        "unit_id": units_df["unit_id"].astype(str),
-                        "channel_id": units_df[ch_col].astype(str),
-                    }
-                ).merge(
-                    qc[["channel_id", "x_um", "y_um"]].drop_duplicates("channel_id"),
-                    on="channel_id",
-                    how="left",
+    wf_df: pd.DataFrame | None = None
+    if not resolved[["x_um", "y_um"]].notna().all().all():
+        if hasattr(bundle, "waveform_features"):
+            wf_df = bundle.waveform_features(rec_id)
+        else:
+            wf_info = bundle.entry(rec_id).get("artifacts", {}).get("waveform_features")
+            if wf_info:
+                wf_path = bundle._resolve_confined(
+                    str(wf_info["relpath"]),
+                    f"{rec_id}:waveform_features",
                 )
-                return tmp[["unit_id", "x_um", "y_um"]].drop_duplicates("unit_id")
+                if wf_path.is_file():
+                    wf_df = read_table(wf_path)
+        if wf_df is not None and not wf_df.empty:
+            wf_df = wf_df.copy()
+            wf_df["unit_id"] = wf_df["unit_id"].astype(str)
+            _fill_from_frame(wf_df)
 
-    u["x_um"] = np.nan
-    u["y_um"] = np.nan
-    return u
+    if not resolved[["x_um", "y_um"]].notna().all().all():
+        qc = bundle.channel_qc(rec_id).copy()
+        if {"channel_id", "x_um", "y_um"} <= set(qc.columns):
+            qc["channel_id"] = qc["channel_id"].astype(str)
+            qc_xy = (
+                qc[["channel_id", "x_um", "y_um"]]
+                .assign(
+                    _cx=lambda d: pd.to_numeric(d["x_um"], errors="coerce"),
+                    _cy=lambda d: pd.to_numeric(d["y_um"], errors="coerce"),
+                )[["channel_id", "_cx", "_cy"]]
+                .dropna(subset=["_cx", "_cy"])
+                .drop_duplicates("channel_id")
+            )
+            for source_df in (units_df, wf_df):
+                if source_df is None or resolved[["x_um", "y_um"]].notna().all().all():
+                    continue
+                for ch_col in ("extremum_channel_id", "main_channel_id", "channel_id"):
+                    if ch_col not in source_df.columns or resolved[["x_um", "y_um"]].notna().all().all():
+                        continue
+                    u_ch = (
+                        pd.DataFrame(
+                            {
+                                "unit_id": source_df["unit_id"].astype(str),
+                                "channel_id": source_df[ch_col].astype(str),
+                            }
+                        )
+                        .drop_duplicates("unit_id")
+                        .merge(qc_xy, on="channel_id", how="left")
+                        .dropna(subset=["_cx", "_cy"])
+                    )
+                    if u_ch.empty:
+                        continue
+                    merged = resolved.merge(u_ch[["unit_id", "_cx", "_cy"]], on="unit_id", how="left")
+                    missing = resolved["x_um"].isna() | resolved["y_um"].isna()
+                    can_fill = missing & merged["_cx"].notna() & merged["_cy"].notna()
+                    if can_fill.any():
+                        resolved.loc[can_fill, "x_um"] = merged.loc[can_fill, "_cx"].to_numpy(float)
+                        resolved.loc[can_fill, "y_um"] = merged.loc[can_fill, "_cy"].to_numpy(float)
+
+    return resolved
 
 
-def _estimate_spatial_decay_slope_per_mm(dist_um: np.ndarray, sttc_vals: np.ndarray) -> float:
-    """Robust linear slope of STTC per +1 mm spatial separation (`d(STTC) / d(mm)`)."""
-    valid = np.isfinite(dist_um) & np.isfinite(sttc_vals) & (dist_um >= 0.0)
+def _estimate_spatial_decay_slope_per_mm(
+    dist_um: np.ndarray,
+    sttc_vals: np.ndarray,
+    *,
+    min_pair_distance_um: float = 15.0,
+    max_pairs_for_theilslopes: int = 4000,
+) -> float:
+    """Robust Theil-Sen slope of STTC per +1 mm spatial separation (`d(STTC) / d(mm)`)."""
+    valid = np.isfinite(dist_um) & np.isfinite(sttc_vals) & (dist_um >= float(min_pair_distance_um))
     d = dist_um[valid] / 1000.0
     v = sttc_vals[valid]
     if len(d) < 3 or float(np.std(d)) < 1e-6:
         return float("nan")
-    slope, _ = np.polyfit(d, v, deg=1)
-    return float(slope)
+    # Cap pair count deterministically before O(M^2) Theil-Sen pairwise slope allocation
+    cap = max(100, int(max_pairs_for_theilslopes))
+    if len(d) > cap:
+        order = np.lexsort((v, d))
+        idx = order[np.linspace(0, len(order) - 1, cap, dtype=int)]
+        d = d[idx]
+        v = v[idx]
+    res = theilslopes(v, d)
+    return float(res.slope)
+
+
+def _estimate_exponential_decay_lambda_um(
+    dist_um: np.ndarray,
+    sttc_vals: np.ndarray,
+    *,
+    min_pair_distance_um: float = 15.0,
+) -> float:
+    """Untrimmed nonlinear exponential spatial decay constant `C(d) = c_inf + C0 * exp(-d / lambda)`.
+
+    Fits across ALL finite pairs with `d >= min_pair_distance_um` (including near-zero
+    and negative STTC values) to avoid upward selection bias from `sttc > 0.01` truncation.
+    Requires R^2 >= 0.25 and an interior `lambda` away from the [1, 10_000] um bounds.
+    """
+    valid = np.isfinite(dist_um) & np.isfinite(sttc_vals) & (dist_um >= float(min_pair_distance_um))
+    d = dist_um[valid].astype(float)
+    v = sttc_vals[valid].astype(float)
+    if len(d) < 4 or float(np.std(d)) < 10.0:
+        return float("nan")
+
+    min_lam = 1.0
+    max_lam = 10_000.0
+    short_mask = d <= float(np.percentile(d, 25))
+    long_mask = d >= float(np.percentile(d, 75))
+    c_inf_init = float(np.clip(np.nanmedian(v[long_mask]) if np.any(long_mask) else 0.0, 0.0, 0.4))
+    short_med = float(np.nanmedian(v[short_mask])) if np.any(short_mask) else float(np.nanmax(v))
+    c0_init = float(np.clip(short_med - c_inf_init, 0.02, 1.5))
+    lam_init = float(np.clip(np.nanmedian(d), 25.0, 2000.0))
+
+    def _exp_2p(dist: np.ndarray, c0: float, lam: float) -> np.ndarray:
+        return c0 * np.exp(-dist / np.maximum(lam, 1e-3))
+
+    def _exp_3p(dist: np.ndarray, c0: float, lam: float, c_inf: float) -> np.ndarray:
+        return c_inf + c0 * np.exp(-dist / np.maximum(lam, 1e-3))
+
+    try:
+        if len(d) >= 6:
+            popt, _ = curve_fit(
+                _exp_3p,
+                d,
+                v,
+                p0=[c0_init, lam_init, c_inf_init],
+                bounds=([1e-4, min_lam, 0.0], [2.0, max_lam, 0.5]),
+                maxfev=5000,
+            )
+            c0_hat, lam_hat, c_inf_hat = float(popt[0]), float(popt[1]), float(popt[2])
+            pred = _exp_3p(d, c0_hat, lam_hat, c_inf_hat)
+        else:
+            popt, _ = curve_fit(
+                _exp_2p,
+                d,
+                v,
+                p0=[max(0.02, short_med), lam_init],
+                bounds=([1e-4, min_lam], [2.0, max_lam]),
+                maxfev=4000,
+            )
+            c0_hat, lam_hat = float(popt[0]), float(popt[1])
+            pred = _exp_2p(d, c0_hat, lam_hat)
+        if not (np.isfinite(c0_hat) and np.isfinite(lam_hat)):
+            return float("nan")
+        if c0_hat < 0.01 or not (min_lam * 1.05 < lam_hat < max_lam * 0.95):
+            return float("nan")
+        ss_tot = float(np.sum((v - float(np.mean(v))) ** 2))
+        ss_res = float(np.sum((v - pred) ** 2))
+        if ss_tot <= 1e-12 or (1.0 - ss_res / ss_tot) < 0.25:
+            return float("nan")
+        return lam_hat
+    except (RuntimeError, ValueError, TypeError, FloatingPointError):
+        return float("nan")
 
 
 def _render_spatial_coupling_figure(
@@ -136,16 +258,31 @@ def _render_spatial_coupling_figure(
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
 
-        fig, ax = plt.subplots(figsize=(7.2, 4.3), dpi=200)
-        palette = ["#1d4ed8", "#dc2626", "#059669", "#d97706", "#7c3aed"]
-        bin_order = ["short_local", "medium_mesoscale", "long_range"]
+        fig, ax = plt.subplots(figsize=(7.6, 4.5), dpi=200)
+        palette = ["#1d4ed8", "#dc2626", "#059669", "#d97706", "#7c3aed", "#0f766e", "#be123c", "#4338ca"]
         bin_labels = ["Short (<150 µm)", "Medium (150–500 µm)", "Long (>500 µm)"]
 
-        strata = list(dict.fromkeys(subject_bins["analysis_label"].astype(str)))
+        plot_df = subject_bins.copy()
+        stratum_parts: list[str] = []
+        if "group" in plot_df.columns and plot_df["group"].astype(str).nunique(dropna=True) > 1:
+            stratum_parts.append("group")
+        if (
+            "treatment_arm" in plot_df.columns
+            and plot_df["treatment_arm"].astype(str).nunique(dropna=True) > 1
+            and not (
+                "group" in stratum_parts
+                and (plot_df["treatment_arm"].astype(str) == plot_df["group"].astype(str)).all()
+            )
+        ):
+            stratum_parts.append("treatment_arm")
+        stratum_parts.append("analysis_label")
+        plot_df["_plot_stratum"] = plot_df[stratum_parts].astype(str).agg(" · ".join, axis=1)
+
+        strata = list(dict.fromkeys(plot_df["_plot_stratum"].astype(str)))
         plotted_any = False
         for idx, label in enumerate(strata):
             color = palette[idx % len(palette)]
-            sub = subject_bins.loc[subject_bins["analysis_label"].astype(str) == label]
+            sub = plot_df.loc[plot_df["_plot_stratum"].astype(str) == label]
             xs, meds, q25s, q75s = [], [], [], []
             for b_idx, col in enumerate(
                 ("short_local_mean_sttc", "medium_mesoscale_mean_sttc", "long_range_mean_sttc")
@@ -177,7 +314,7 @@ def _render_spatial_coupling_figure(
             saved.append(str(p))
         plt.close(fig)
         return saved
-    except Exception:
+    except (ImportError, OSError, RuntimeError, ValueError):
         svg_path = fig_dir / f"{stem}.svg"
         svg_path.write_text(
             '<svg xmlns="http://www.w3.org/2000/svg" width="640" height="140">'
@@ -193,6 +330,7 @@ def run_spatial_distance_coupling(
     bundle_or_derivatives: CanonicalMEABundle | str | Path,
     output_dir: str | Path,
     *,
+    min_pair_distance_um: float = 15.0,
     short_max_um: float = 150.0,
     medium_max_um: float = 500.0,
     sttc_dt_s: float = 0.02,
@@ -201,8 +339,8 @@ def run_spatial_distance_coupling(
     minimum_n_for_test: int = 6,
 ) -> dict[str, Any]:
     """Compute distance-dependent STTC coupling decay and active spatial dispersion."""
-    if not (0.0 < short_max_um < medium_max_um):
-        raise ValueError("Require 0 < short_max_um < medium_max_um")
+    if not (0.0 <= min_pair_distance_um < short_max_um < medium_max_um):
+        raise ValueError("Require 0 <= min_pair_distance_um < short_max_um < medium_max_um")
 
     bundle = (
         bundle_or_derivatives
@@ -261,6 +399,7 @@ def run_spatial_distance_coupling(
             if spike_rows
             else pd.DataFrame(columns=["recording_id", "unit_id", "time_s"])
         )
+        dynamic_max_pairs = max(250_000, len(trains) * max(0, len(trains) - 1) // 2 + 1)
         edges = compute_sttc_edges(
             spikes_df,
             rec_ev,
@@ -270,7 +409,7 @@ def run_spatial_distance_coupling(
                 "sttc_min_spikes_per_event": int(sttc_min_spikes),
                 "sttc_node_scope": "recording",
                 "sttc_min_spikes_total": int(sttc_min_spikes),
-                "max_pairs": 250_000,
+                "max_pairs": dynamic_max_pairs,
             },
             node_column="unit_id",
             bad_intervals=clock.excluded_intervals,
@@ -283,7 +422,9 @@ def run_spatial_distance_coupling(
                 pb = coord_map.get(str(edge_row.target))
                 if pa is not None and pb is not None:
                     d_um = float(np.hypot(pa[0] - pb[0], pa[1] - pb[1]))
-                    if d_um < short_max_um:
+                    if d_um < min_pair_distance_um:
+                        b_name = "excluded_near_zero_distance"
+                    elif d_um < short_max_um:
                         b_name = "short_local"
                     elif d_um <= medium_max_um:
                         b_name = "medium_mesoscale"
@@ -304,7 +445,11 @@ def run_spatial_distance_coupling(
             ev_id = str(ev_row.event_id)
             phase_str = str(ev_row.phase)
             ev_edges = (
-                edges.loc[(edges["event_id"].astype(str) == ev_id) & edges["estimable"]]
+                edges.loc[
+                    (edges["event_id"].astype(str) == ev_id)
+                    & edges["estimable"]
+                    & (edges["distance_bin"] != "excluded_near_zero_distance")
+                ]
                 if not edges.empty
                 else pd.DataFrame()
             )
@@ -318,10 +463,16 @@ def run_spatial_distance_coupling(
                 if not ev_edges.empty
                 else np.empty(0, dtype=float)
             )
-            long_vals = (
-                ev_edges.loc[ev_edges["distance_bin"] == "long_range", "value"].to_numpy(float)
+            long_df = (
+                ev_edges.loc[ev_edges["distance_bin"] == "long_range"]
                 if not ev_edges.empty
-                else np.empty(0, dtype=float)
+                else pd.DataFrame()
+            )
+            long_vals = long_df["value"].to_numpy(float) if not long_df.empty else np.empty(0, dtype=float)
+            long_mean_dist = (
+                float(np.nanmean(long_df["distance_um"].to_numpy(float)))
+                if not long_df.empty
+                else float("nan")
             )
             short_mean = float(np.nanmean(short_vals)) if len(short_vals) else float("nan")
             med_mean = float(np.nanmean(med_vals)) if len(med_vals) else float("nan")
@@ -330,6 +481,16 @@ def run_spatial_distance_coupling(
                 _estimate_spatial_decay_slope_per_mm(
                     ev_edges["distance_um"].to_numpy(float),
                     ev_edges["value"].to_numpy(float),
+                    min_pair_distance_um=min_pair_distance_um,
+                )
+                if not ev_edges.empty
+                else float("nan")
+            )
+            lambda_um = (
+                _estimate_exponential_decay_lambda_um(
+                    ev_edges["distance_um"].to_numpy(float),
+                    ev_edges["value"].to_numpy(float),
+                    min_pair_distance_um=min_pair_distance_um,
                 )
                 if not ev_edges.empty
                 else float("nan")
@@ -355,21 +516,27 @@ def run_spatial_distance_coupling(
                     "phase": phase_str,
                     "condition": str(ev_row.condition),
                     "valid_duration_s": float(clock.valid_duration(float(ev_row.start_s), float(ev_row.stop_s))),
-                    "n_estimable_pairs": int(len(ev_edges)),
+                    "n_estimable_pairs": len(ev_edges),
                     "short_local_mean_sttc": short_mean,
                     "medium_mesoscale_mean_sttc": med_mean,
                     "long_range_mean_sttc": long_mean,
+                    "long_range_mean_distance_um": long_mean_dist,
                     "local_minus_long_sttc": (
                         short_mean - long_mean
                         if (np.isfinite(short_mean) and np.isfinite(long_mean))
                         else float("nan")
                     ),
                     "sttc_slope_per_mm": slope_mm,
+                    "lambda_decay_um": lambda_um,
                     "active_radius_gyration_um": rg_um,
                 }
             )
 
     unit_rates_df = pd.concat(unit_rate_parts, ignore_index=True)
+    if unit_rates_df.empty:
+        raise ValueError(
+            "No curated units found across any recording in the bundle for spatial distance coupling analysis."
+        )
     unit_rates_norm = anchor.normalize_features(
         unit_rates_df,
         value_columns=("firing_rate_hz",),
@@ -383,6 +550,23 @@ def run_spatial_distance_coupling(
         _write_pair(out, "pairwise_distance_sttc_edges", pair_edges_df)
 
     rec_spatial_df = pd.DataFrame(rec_spatial_rows)
+    base_phases = sorted(set(anchor.baseline_events["phase"].astype(str)))
+    base_event_keys = set(
+        zip(
+            anchor.baseline_events["recording_id"].astype(str),
+            anchor.baseline_events["event_id"].astype(str),
+        )
+    )
+    if len(base_phases) > 1:
+        rec_spatial_df["semantic_phase"] = [
+            "baseline" if (str(r.recording_id), str(r.event_id)) in base_event_keys else str(r.phase)
+            for r in rec_spatial_df.itertuples(index=False)
+        ]
+        agg_label_col = "semantic_phase"
+        base_label = "baseline"
+    else:
+        agg_label_col = "phase"
+        base_label = base_phases[0]
     _write_pair(out, "recording_spatial_coupling_summary", rec_spatial_df)
 
     engine = SubjectInferenceEngine(
@@ -390,18 +574,23 @@ def run_spatial_distance_coupling(
         inference_unit="auto",
         minimum_n_for_test=minimum_n_for_test,
     )
+    passthrough_cols = ("treatment_arm",) if "treatment_arm" in bundle.recordings.columns else ()
     subject_spatial = engine.aggregate_to_inference_units(
         rec_spatial_df,
-        label_column="phase",
+        label_column=agg_label_col,
+        passthrough_recording_cols=passthrough_cols,
     )
     _write_pair(out, "subject_spatial_coupling_summary", subject_spatial)
 
-    base_phases = sorted(set(anchor.baseline_events["phase"].astype(str)))
-    base_label = base_phases[0]
     other_labels = [
         lab for lab in dict.fromkeys(subject_spatial["analysis_label"].astype(str)) if lab != base_label
     ]
     contrasts = [(base_label, lab) for lab in other_labels]
+    strat_cols = tuple(
+        c
+        for c in ("group", "treatment_arm")
+        if c in subject_spatial.columns and subject_spatial[c].astype(str).nunique(dropna=True) > 1
+    )
     contrast_df = (
         engine.paired_contrasts(
             subject_spatial,
@@ -414,10 +603,12 @@ def run_spatial_distance_coupling(
                     "long_range_mean_sttc",
                     "local_minus_long_sttc",
                     "sttc_slope_per_mm",
+                    "lambda_decay_um",
                     "active_radius_gyration_um",
                 )
                 if c in subject_spatial.columns
             ],
+            stratify_by=strat_cols or None,
         )
         if contrasts
         else pd.DataFrame()
@@ -428,12 +619,17 @@ def run_spatial_distance_coupling(
     figures = _render_spatial_coupling_figure(out, subject_spatial)
     config_snapshot = {
         "playbook": "spatial_distance_coupling",
+        "min_pair_distance_um": float(min_pair_distance_um),
         "short_max_um": float(short_max_um),
         "medium_max_um": float(medium_max_um),
         "sttc_dt_s": float(sttc_dt_s),
         "sttc_min_spikes": int(sttc_min_spikes),
         "quality_tiers": list(quality_tiers),
         "minimum_n_for_test": minimum_n_for_test,
+    }
+    expected_subject_stage_pairs = {
+        str(subj): sorted(set(s_grp["analysis_label"].astype(str)))
+        for subj, s_grp in subject_spatial.groupby("inference_unit_id", sort=True, observed=True)
     }
     write_run_manifest(
         out / "run_manifest.json",
@@ -444,6 +640,7 @@ def run_spatial_distance_coupling(
             "inference_unit_type": engine.inference_unit_type,
             "n_recordings": len(bundle.recording_ids),
             "expected_analysis_labels": sorted(set(subject_spatial["analysis_label"].astype(str))),
+            "expected_subject_stage_pairs": expected_subject_stage_pairs,
             "figures": figures,
         },
     )
@@ -462,20 +659,28 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--derivatives", required=True, help="Path to locked project derivatives/ directory")
     parser.add_argument("--output-dir", required=True, help="Output directory for spatial coupling tables and figures")
+    parser.add_argument("--min-pair-distance-um", type=float, default=15.0)
     parser.add_argument("--short-max-um", type=float, default=150.0)
     parser.add_argument("--medium-max-um", type=float, default=500.0)
     parser.add_argument("--sttc-dt-s", type=float, default=0.02)
     parser.add_argument("--sttc-min-spikes", type=int, default=5)
+    parser.add_argument("--quality-tiers", default="SUA_strict,SUA_lenient")
     parser.add_argument("--minimum-n-for-test", type=int, default=6)
     args = parser.parse_args(argv)
+    tiers = tuple(t.strip() for t in str(args.quality_tiers).split(",") if t.strip()) or (
+        "SUA_strict",
+        "SUA_lenient",
+    )
 
     summary = run_spatial_distance_coupling(
         args.derivatives,
         args.output_dir,
+        min_pair_distance_um=args.min_pair_distance_um,
         short_max_um=args.short_max_um,
         medium_max_um=args.medium_max_um,
         sttc_dt_s=args.sttc_dt_s,
         sttc_min_spikes=args.sttc_min_spikes,
+        quality_tiers=tiers,
         minimum_n_for_test=args.minimum_n_for_test,
     )
     print(json.dumps(summary, indent=2, ensure_ascii=False))

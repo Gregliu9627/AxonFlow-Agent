@@ -12,13 +12,12 @@ from __future__ import annotations
 
 import argparse
 import json
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 import numpy as np
 import pandas as pd
-from scipy.optimize import curve_fit
-
 from maxone_mea.downstream import (
     BaselineAnchor,
     CanonicalMEABundle,
@@ -29,6 +28,7 @@ from maxone_mea.downstream import (
     load_canonical_bundle,
 )
 from maxone_mea.provenance import write_run_manifest
+from scipy.optimize import curve_fit
 
 
 def _write_pair(out_dir: Path, stem: str, df: pd.DataFrame) -> None:
@@ -51,7 +51,7 @@ def _is_washout_window(row: pd.Series) -> bool:
 
 
 def _fit_mono_exponential_tau(t_rel_s: np.ndarray, y: np.ndarray) -> float:
-    """Fit `y(t) = y0 + delta * (1 - exp(-t / tau))` on estimable wash-in points."""
+    """Fit anchored wash-in `y(t) = A * (1 - exp(-t / tau))` with R^2, sign, and boundary checks."""
     valid = np.isfinite(t_rel_s) & np.isfinite(y) & (t_rel_s >= 0.0)
     t_v = t_rel_s[valid]
     y_v = y[valid]
@@ -61,29 +61,42 @@ def _fit_mono_exponential_tau(t_rel_s: np.ndarray, y: np.ndarray) -> float:
     if span <= 0:
         return float("nan")
 
-    y0_init = float(y_v[0])
     y_ss_init = float(np.mean(y_v[max(1, (2 * len(y_v)) // 3) :]))
-    delta_init = y_ss_init - y0_init
-    if abs(delta_init) < 0.05:
+    if abs(y_ss_init) < 0.05:
         return float("nan")
 
-    def _model(t: np.ndarray, y0: float, delta: float, tau: float) -> np.ndarray:
-        return y0 + delta * (1.0 - np.exp(-np.clip(t, 0.0, None) / np.maximum(tau, 1e-3)))
+    tau_min = 1.0
+    tau_max = max(30.0, 3.0 * span)
+
+    def _model(t: np.ndarray, amplitude: float, tau: float) -> np.ndarray:
+        return amplitude * (1.0 - np.exp(-np.clip(t, 0.0, None) / np.maximum(tau, 1e-3)))
 
     try:
         popt, _ = curve_fit(
             _model,
             t_v,
             y_v,
-            p0=[y0_init, delta_init, max(5.0, 0.25 * span)],
-            bounds=(
-                [-20.0, -20.0, 1.0],
-                [20.0, 20.0, max(30.0, 3.0 * span)],
-            ),
+            p0=[y_ss_init, max(5.0, 0.25 * span)],
+            bounds=([-20.0, tau_min], [20.0, tau_max]),
             maxfev=2500,
         )
-        return float(popt[2])
-    except Exception:
+        amp_hat, tau_hat = float(popt[0]), float(popt[1])
+        if not (np.isfinite(amp_hat) and np.isfinite(tau_hat)):
+            return float("nan")
+        if abs(amp_hat) < 0.05 or np.sign(amp_hat) != np.sign(y_ss_init):
+            return float("nan")
+        if tau_hat <= tau_min * 1.05 or tau_hat >= tau_max * 0.95:
+            return float("nan")
+        y_pred = _model(t_v, amp_hat, tau_hat)
+        ss_tot = float(np.sum((y_v - float(np.mean(y_v))) ** 2))
+        ss_res = float(np.sum((y_v - y_pred) ** 2))
+        if ss_tot <= 1e-12:
+            return float("nan")
+        r2 = 1.0 - (ss_res / ss_tot)
+        if r2 < 0.50:
+            return float("nan")
+        return tau_hat
+    except (RuntimeError, ValueError, TypeError, FloatingPointError):
         return float("nan")
 
 
@@ -101,7 +114,22 @@ def _summarize_entity_kinetics(
     drug_sub = ordered.loc[is_drug]
     wash_sub = ordered.loc[is_wash]
 
-    base_rate = float(base_sub["firing_rate_hz"].mean()) if not base_sub.empty else float("nan")
+    if "firing_rate_hz_baseline" in ordered.columns and ordered["firing_rate_hz_baseline"].notna().any():
+        base_rate = float(pd.to_numeric(ordered["firing_rate_hz_baseline"], errors="coerce").dropna().iloc[0])
+    elif not base_sub.empty:
+        b_rates = pd.to_numeric(base_sub["firing_rate_hz"], errors="coerce")
+        if "valid_duration_s" in base_sub.columns:
+            b_w = pd.to_numeric(base_sub["valid_duration_s"], errors="coerce").fillna(0.0).clip(lower=0.0)
+            valid_b = b_rates.notna() & (b_w > 0.0)
+            base_rate = (
+                float(np.average(b_rates.loc[valid_b].to_numpy(float), weights=b_w.loc[valid_b].to_numpy(float)))
+                if valid_b.any()
+                else float("nan")
+            )
+        else:
+            base_rate = float(b_rates.mean()) if b_rates.notna().any() else float("nan")
+    else:
+        base_rate = float("nan")
     if drug_sub.empty:
         return {
             "baseline_mean_rate_hz": base_rate,
@@ -110,6 +138,7 @@ def _summarize_entity_kinetics(
             "peak_signed_effect_log2fc": float("nan"),
             "t50_onset_s": float("nan"),
             "tau_exp_onset_s": float("nan"),
+            "tau_exp_estimable": False,
             "plateau_iqr_log2fc": float("nan"),
             "washout_recovery_fraction": float("nan"),
         }
@@ -155,38 +184,53 @@ def _summarize_entity_kinetics(
     plateau_iqr = (
         float(np.percentile(half_vals, 75) - np.percentile(half_vals, 25))
         if len(half_vals) >= 2
-        else 0.0
+        else float("nan")
     )
 
     recovery_frac = float("nan")
     if not wash_sub.empty:
+        # Slice the temporal second half of washout BEFORE dropping NaN/masked windows so
+        # masked late-washout bins never pull early-washout kinetics into steady-state recovery.
+        late_wash_df = wash_sub.iloc[len(wash_sub) // 2 :]
         # Always measure washout recovery from an estimand that NEVER used the unit's own
         # late-washout window as a detrending anchor (which would force late washout ~0
         # and manufacture ~100% fake recovery on persistent inhibition!).
+        use_veh_adj = False
         if "firing_rate_hz_vehicle_adjusted_log2fc" in ordered.columns:
-            d_veh_adj = pd.to_numeric(
-                drug_sub["firing_rate_hz_vehicle_adjusted_log2fc"], errors="coerce"
-            ).to_numpy(float)
-            w_veh_adj = pd.to_numeric(
-                wash_sub["firing_rate_hz_vehicle_adjusted_log2fc"], errors="coerce"
-            ).dropna().to_numpy(float)
-            ss_veh_adj = (
-                float(np.nanmean(d_veh_adj[tail_start:]))
-                if np.isfinite(d_veh_adj[tail_start:]).any()
-                else float("nan")
+            unmatched_group = (
+                "vehicle_match_status" in ordered.columns
+                and ordered["vehicle_match_status"].astype(str).eq("unmatched_no_vehicle_group").all()
             )
-            if len(w_veh_adj) and np.isfinite(ss_veh_adj) and abs(ss_veh_adj) >= 0.10:
-                late_w = float(np.mean(w_veh_adj[len(w_veh_adj) // 2 :]))
-                recovery_frac = float(np.clip(1.0 - (late_w / ss_veh_adj), -1.0, 2.0))
-        else:
-            w_rates = pd.to_numeric(wash_sub["firing_rate_hz"], errors="coerce").dropna().to_numpy(float)
+            if not unmatched_group:
+                d_veh_adj = pd.to_numeric(
+                    drug_sub["firing_rate_hz_vehicle_adjusted_log2fc"], errors="coerce"
+                ).to_numpy(float)
+                late_w_arr = pd.to_numeric(
+                    late_wash_df["firing_rate_hz_vehicle_adjusted_log2fc"], errors="coerce"
+                ).dropna().to_numpy(float)
+                ss_veh_adj = (
+                    float(np.nanmean(d_veh_adj[tail_start:]))
+                    if np.isfinite(d_veh_adj[tail_start:]).any()
+                    else float("nan")
+                )
+                use_veh_adj = True
+                if len(late_w_arr) and np.isfinite(ss_veh_adj):
+                    late_w = float(np.mean(late_w_arr))
+                    # Evaluate recovery in linear fold-change space (2**log2fc) so 50% firing-rate
+                    # recovery yields 0.500 consistently under both raw and flat-Vehicle detrending.
+                    ss_fc = float(2.0 ** ss_veh_adj)
+                    late_fc = float(2.0 ** late_w)
+                    if abs(1.0 - ss_fc) >= 0.07:
+                        recovery_frac = float(np.clip((late_fc - ss_fc) / (1.0 - ss_fc), -1.0, 2.0))
+        if not use_veh_adj:
+            w_rates = pd.to_numeric(late_wash_df["firing_rate_hz"], errors="coerce").dropna().to_numpy(float)
             if (
                 len(w_rates)
                 and np.isfinite(base_rate)
                 and np.isfinite(ss_rate)
                 and abs(base_rate - ss_rate) >= max(0.10, 0.05 * abs(base_rate))
             ):
-                late_wash_rate = float(np.mean(w_rates[len(w_rates) // 2 :]))
+                late_wash_rate = float(np.mean(w_rates))
                 recovery_frac = float(
                     np.clip((late_wash_rate - ss_rate) / (base_rate - ss_rate), -1.0, 2.0)
                 )
@@ -198,6 +242,7 @@ def _summarize_entity_kinetics(
         "peak_signed_effect_log2fc": peak_signed,
         "t50_onset_s": t50,
         "tau_exp_onset_s": tau_exp,
+        "tau_exp_estimable": bool(np.isfinite(tau_exp)),
         "plateau_iqr_log2fc": plateau_iqr,
         "washout_recovery_fraction": recovery_frac,
     }
@@ -223,12 +268,23 @@ def _render_pkpd_figure(
         import matplotlib.pyplot as plt
 
         fig, ax = plt.subplots(figsize=(7.6, 4.3), dpi=200)
-        palette = ["#1d4ed8", "#dc2626", "#059669", "#d97706", "#7c3aed"]
-        groups = list(dict.fromkeys(subject_timecourse["group"].astype(str)))
+        palette = ["#1d4ed8", "#dc2626", "#059669", "#d97706", "#7c3aed", "#0f766e"]
+        plot_df = subject_timecourse.copy()
+        if (
+            "treatment_arm" in plot_df.columns
+            and plot_df["treatment_arm"].astype(str).nunique() > 1
+            and not (plot_df["treatment_arm"].astype(str) == plot_df["group"].astype(str)).all()
+        ):
+            plot_df["_plot_stratum"] = (
+                plot_df["group"].astype(str) + ":" + plot_df["treatment_arm"].astype(str)
+            )
+        else:
+            plot_df["_plot_stratum"] = plot_df["group"].astype(str)
+        groups = list(dict.fromkeys(plot_df["_plot_stratum"].astype(str)))
 
         for g_idx, g_name in enumerate(groups):
             color = palette[g_idx % len(palette)]
-            sub = subject_timecourse.loc[subject_timecourse["group"].astype(str) == g_name].sort_values(
+            sub = plot_df.loc[plot_df["_plot_stratum"].astype(str) == g_name].sort_values(
                 "time_from_drug_onset_min"
             )
             for _, u_grp in sub.groupby("inference_unit_id", sort=False):
@@ -283,7 +339,7 @@ def _render_pkpd_figure(
             saved.append(str(p))
         plt.close(fig)
         return saved
-    except Exception:
+    except (ImportError, OSError, RuntimeError, ValueError):
         svg_path = fig_dir / f"{stem}.svg"
         svg_path.write_text(
             '<svg xmlns="http://www.w3.org/2000/svg" width="640" height="140">'
@@ -304,6 +360,7 @@ def run_sliding_window_pkpd(
     min_valid_fraction: float = 0.5,
     detrend_method: str = "none",
     vehicle_arm: str = "Vehicle",
+    drug_phase: str | None = None,
     quality_tiers: tuple[str, ...] = ("SUA_strict", "SUA_lenient"),
     minimum_n_for_test: int = 6,
 ) -> dict[str, Any]:
@@ -327,6 +384,8 @@ def run_sliding_window_pkpd(
 
     sliding_parts: list[pd.DataFrame] = []
     sliding_base_rows: list[pd.DataFrame] = []
+    proto_base_parts: list[pd.DataFrame] = []
+    overlapping_windows = eff_step_s < float(window_s) - 1e-9
     declared_windows_by_recording: dict[str, list[str]] = {}
 
     for rec_id in bundle.recording_ids:
@@ -356,6 +415,12 @@ def run_sliding_window_pkpd(
         win_tables: list[pd.DataFrame] = []
         drug_onset_s: float | None = None
         epoch_anchor_s: dict[str, float] = {}
+        matched_drug_phases: list[str] = []
+        drug_phase_set = (
+            {p.strip() for p in str(drug_phase).split(",") if p.strip()}
+            if drug_phase is not None
+            else None
+        )
         for ev_row in rec_ev.itertuples(index=False):
             ev_id = str(ev_row.event_id)
             phase_str = str(ev_row.phase)
@@ -365,8 +430,17 @@ def run_sliding_window_pkpd(
                 ep_label = "baseline"
             elif _is_washout_window(pd.Series({"role": role_str, "phase": phase_str})):
                 ep_label = "washout"
+            elif drug_phase_set is not None:
+                if phase_str in drug_phase_set or cond_str in drug_phase_set:
+                    ep_label = "drug"
+                    matched_drug_phases.append(phase_str)
+                    if drug_onset_s is None:
+                        drug_onset_s = float(ev_row.start_s)
+                else:
+                    ep_label = "other"
             elif _is_drug_window(pd.Series({"role": role_str, "phase": phase_str})):
                 ep_label = "drug"
+                matched_drug_phases.append(phase_str)
                 if drug_onset_s is None:
                     drug_onset_s = float(ev_row.start_s)
             else:
@@ -399,6 +473,19 @@ def run_sliding_window_pkpd(
                 sliding_base_rows.append(sub_wins.copy())
             win_tables.append(sub_wins)
 
+        distinct_drug_phases = list(dict.fromkeys(matched_drug_phases))
+        if drug_phase is not None and not distinct_drug_phases:
+            raise ValueError(
+                f"Recording {rec_id!r} has 0 events matching requested --drug-phase={drug_phase!r}."
+            )
+        if len(distinct_drug_phases) > 1:
+            raise ValueError(
+                f"Recording {rec_id!r} has multiple distinct drug phases {distinct_drug_phases} "
+                "(would conflate multi-dose PK/PD kinetics); pass --drug-phase to isolate one dose per recording."
+            )
+
+        if not win_tables:
+            continue
         all_wins = pd.concat(win_tables, ignore_index=True)
         all_wins = all_wins.sort_values("start_s").reset_index(drop=True)
         if drug_onset_s is None:
@@ -429,7 +516,7 @@ def run_sliding_window_pkpd(
                 rel_stop = float(w_row.stop_s) - anchor_t
                 offset_s = float(w_row.center_s) - anchor_t
                 grid_pos = rel_stop / float(eff_step_s)
-                grid_int = int(round(grid_pos))
+                grid_int = round(grid_pos)
                 on_grid = (not is_partial) and abs(grid_pos - grid_int) <= 1e-6
                 if on_grid:
                     idx = grid_int - 1
@@ -445,7 +532,7 @@ def run_sliding_window_pkpd(
                 rel_stop = float(w_row.stop_s) - anchor_t
                 offset_s = float(w_row.center_s) - anchor_t
                 grid_pos = rel_start / float(eff_step_s)
-                grid_int = int(round(grid_pos))
+                grid_int = round(grid_pos)
                 on_grid = (not is_partial) and abs(grid_pos - grid_int) <= 1e-6
                 if on_grid:
                     idx = grid_int
@@ -474,6 +561,19 @@ def run_sliding_window_pkpd(
             entity_column="unit_id",
             window_id_column="event_id",
         )
+        if overlapping_windows:
+            rec_base_ev = event_anchor.baseline_events.loc[
+                event_anchor.baseline_events["recording_id"].astype(str) == str(rec_id)
+            ]
+            if not rec_base_ev.empty:
+                proto_base_parts.append(
+                    clock.measure_spike_trains(
+                        trains,
+                        rec_base_ev,
+                        entity_column="unit_id",
+                        window_id_column="event_id",
+                    )
+                )
         win_meta = all_wins[
             [
                 "event_id",
@@ -495,21 +595,65 @@ def run_sliding_window_pkpd(
         measured["time_from_drug_onset_min"] = measured["time_from_drug_onset_s"] / 60.0
         sliding_parts.append(measured)
 
+    if not sliding_parts or not sliding_base_rows:
+        raise ValueError("No estimable sliding windows could be constructed across the cohort.")
     sliding_df = pd.concat(sliding_parts, ignore_index=True)
+    if sliding_df.empty:
+        raise ValueError(
+            "No curated units found across any recording in the bundle for sliding-window PK/PD analysis."
+        )
     sliding_anchor = BaselineAnchor(baseline_events=pd.concat(sliding_base_rows, ignore_index=True))
-    sliding_norm = sliding_anchor.normalize_features(
-        sliding_df,
-        value_columns=("firing_rate_hz", "burst_rate_per_min"),
-        entity_column="unit_id",
-        window_id_column="event_id",
-    )
+    if overlapping_windows and proto_base_parts:
+        # For overlapping sliding windows (step_s < window_s), normalize strictly against
+        # the non-overlapping protocol baseline events so interior baseline spikes are not
+        # multi-counted relative to boundary spikes.
+        proto_base_df = pd.concat(proto_base_parts, ignore_index=True)
+        combined_norm = event_anchor.normalize_features(
+            pd.concat(
+                [
+                    proto_base_df.assign(_is_proto_anchor=True),
+                    sliding_df.assign(_is_proto_anchor=False),
+                ],
+                ignore_index=True,
+            ),
+            value_columns=("firing_rate_hz", "burst_rate_per_min"),
+            entity_column="unit_id",
+            window_id_column="event_id",
+        )
+        sliding_norm = (
+            combined_norm.loc[~combined_norm["_is_proto_anchor"]]
+            .drop(columns=["_is_proto_anchor"])
+            .reset_index(drop=True)
+        )
+    else:
+        sliding_norm = sliding_anchor.normalize_features(
+            sliding_df,
+            value_columns=("firing_rate_hz", "burst_rate_per_min"),
+            entity_column="unit_id",
+            window_id_column="event_id",
+        )
 
     has_washout = bool((sliding_norm["pkpd_epoch"] == "washout").any())
-    has_vehicle_cohort = bool(
-        "treatment_arm" in bundle.recordings.columns
-        and (bundle.recordings["treatment_arm"].astype(str) == str(vehicle_arm)).any()
-        and (bundle.recordings["treatment_arm"].astype(str) != str(vehicle_arm)).any()
+    rec_meta_all = bundle.recordings.copy()
+    is_factorial = bool(
+        "group" in rec_meta_all.columns
+        and "treatment_arm" in rec_meta_all.columns
+        and rec_meta_all["group"].astype(str).nunique() >= 2
+        and not (rec_meta_all["group"].astype(str) == rec_meta_all["treatment_arm"].astype(str)).all()
     )
+    has_vehicle_any = bool(
+        "treatment_arm" in rec_meta_all.columns
+        and (rec_meta_all["treatment_arm"].astype(str) == str(vehicle_arm)).any()
+        and (rec_meta_all["treatment_arm"].astype(str) != str(vehicle_arm)).any()
+    )
+    if has_vehicle_any and is_factorial:
+        # Require a matched Vehicle cohort in EVERY biological group before auto-enabling Vehicle detrending
+        has_vehicle_cohort = all(
+            (g_df["treatment_arm"].astype(str) == str(vehicle_arm)).any()
+            for _, g_df in rec_meta_all.groupby("group", observed=True)
+        )
+    else:
+        has_vehicle_cohort = has_vehicle_any
     applied_detrend = "none"
     if detrend_method == "auto":
         # Never auto-enable baseline_washout_* self-anchoring without an independent Vehicle cohort
@@ -533,24 +677,65 @@ def run_sliding_window_pkpd(
         )
         effect_col = "firing_rate_hz_detrended_log2fc"
     elif applied_detrend == "vehicle_cohort_curve":
-        veh_recs = set(
-            bundle.recordings.loc[
-                bundle.recordings["treatment_arm"].astype(str) == str(vehicle_arm), "recording_id"
-            ].astype(str)
-        )
-        if not veh_recs:
+        rec_meta = bundle.recordings.copy()
+        veh_meta = rec_meta.loc[rec_meta["treatment_arm"].astype(str) == str(vehicle_arm)]
+        if veh_meta.empty:
             raise ValueError(f"No recordings found in treatment_arm={vehicle_arm!r} for vehicle_cohort_curve detrending")
-        veh_ref = sliding_norm.loc[sliding_norm["recording_id"].astype(str).isin(veh_recs)].copy()
-        sliding_norm = detrend_rundown(
-            sliding_norm,
-            sliding_anchor,
-            value_column="firing_rate_hz",
-            entity_columns=("recording_id", "unit_id"),
-            method="vehicle_cohort_curve",
-            vehicle_reference_table=veh_ref,
-            stage_column="pkpd_epoch",
-            time_key_column="bin_rank",
-        )
+        veh_groups = set(veh_meta["group"].astype(str)) if "group" in veh_meta.columns else set()
+        if len(veh_groups) >= 2 or is_factorial:
+            # Multi-model/genotype factorial design: scope Vehicle detrending strictly within each `group`
+            detrended_parts: list[pd.DataFrame] = []
+            for _, grp_meta in rec_meta.groupby("group", sort=False, observed=True):
+                grp_recs = set(grp_meta["recording_id"].astype(str))
+                grp_sliding = sliding_norm.loc[sliding_norm["recording_id"].astype(str).isin(grp_recs)].copy()
+                if grp_sliding.empty:
+                    continue
+                grp_veh_recs = set(
+                    grp_meta.loc[
+                        grp_meta["treatment_arm"].astype(str) == str(vehicle_arm), "recording_id"
+                    ].astype(str)
+                )
+                grp_veh_ref = grp_sliding.loc[
+                    grp_sliding["recording_id"].astype(str).isin(grp_veh_recs)
+                ].copy()
+                if grp_veh_recs and not grp_veh_ref.empty:
+                    detrended_parts.append(
+                        detrend_rundown(
+                            grp_sliding,
+                            sliding_anchor,
+                            value_column="firing_rate_hz",
+                            entity_columns=("recording_id", "unit_id"),
+                            method="vehicle_cohort_curve",
+                            vehicle_reference_table=grp_veh_ref,
+                            stage_column="pkpd_epoch",
+                            time_key_column="bin_rank",
+                            recordings_metadata=grp_meta,
+                        )
+                    )
+                else:
+                    grp_sliding["firing_rate_hz_vehicle_baseline_log2fc"] = np.nan
+                    grp_sliding["firing_rate_hz_vehicle_adjusted_log2fc"] = np.nan
+                    grp_sliding["vehicle_match_status"] = "unmatched_no_vehicle_group"
+                    detrended_parts.append(grp_sliding)
+            sliding_norm = pd.concat(detrended_parts, ignore_index=True)
+        else:
+            veh_recs = set(veh_meta["recording_id"].astype(str))
+            veh_ref = sliding_norm.loc[sliding_norm["recording_id"].astype(str).isin(veh_recs)].copy()
+            if veh_ref.empty:
+                raise ValueError(
+                    f"No curated-unit sliding rows found in treatment_arm={vehicle_arm!r} for vehicle_cohort_curve detrending"
+                )
+            sliding_norm = detrend_rundown(
+                sliding_norm,
+                sliding_anchor,
+                value_column="firing_rate_hz",
+                entity_columns=("recording_id", "unit_id"),
+                method="vehicle_cohort_curve",
+                vehicle_reference_table=veh_ref,
+                stage_column="pkpd_epoch",
+                time_key_column="bin_rank",
+                recordings_metadata=rec_meta,
+            )
         effect_col = "firing_rate_hz_vehicle_adjusted_log2fc"
     else:
         effect_col = "firing_rate_hz_log2fc_vs_baseline"
@@ -569,7 +754,7 @@ def run_sliding_window_pkpd(
     if "vehicle_match_status" in sliding_norm.columns:
         st_s = sliding_norm["vehicle_match_status"].astype(str)
         vehicle_alignment_audit["n_vehicle_matched_rows"] = int((st_s == "matched").sum())
-        unmatched_mask = st_s.isin({"unmatched_no_vehicle_window_in_stage", "unmatched_window_span_mismatch"})
+        unmatched_mask = st_s.str.startswith("unmatched_")
         vehicle_alignment_audit["n_vehicle_unmatched_rows"] = int(unmatched_mask.sum())
         vehicle_alignment_audit["unmatched_aligned_bins"] = sorted(
             sliding_norm.loc[unmatched_mask, "bin_rank"].astype(str).unique().tolist()
@@ -583,10 +768,23 @@ def run_sliding_window_pkpd(
         kin = _summarize_entity_kinetics(grp, effect_col=effect_col)
         if "vehicle_match_status" in grp.columns:
             kin["n_unmatched_vehicle_windows"] = int(
-                (grp["vehicle_match_status"].astype(str) == "unmatched_no_vehicle_window_in_stage").sum()
+                grp["vehicle_match_status"].astype(str).str.startswith("unmatched_").sum()
             )
         unit_kin_rows.append({"recording_id": str(rec_id), "unit_id": str(uid), **kin})
-    unit_kin_df = pd.DataFrame(unit_kin_rows)
+    unit_kin_cols = [
+        "recording_id",
+        "unit_id",
+        "baseline_mean_rate_hz",
+        "drug_steady_state_rate_hz",
+        "steady_state_effect_log2fc",
+        "peak_signed_effect_log2fc",
+        "t50_onset_s",
+        "tau_exp_onset_s",
+        "tau_exp_estimable",
+        "plateau_iqr_log2fc",
+        "washout_recovery_fraction",
+    ]
+    unit_kin_df = pd.DataFrame(unit_kin_rows) if unit_kin_rows else pd.DataFrame(columns=unit_kin_cols)
     _write_pair(out, "unit_pkpd_kinetics", unit_kin_df)
 
     # Aggregate sliding timecourse & epoch summaries to biological replicate (`inference_unit_id`)
@@ -595,9 +793,11 @@ def run_sliding_window_pkpd(
         inference_unit="auto",
         minimum_n_for_test=minimum_n_for_test,
     )
+    passthrough_cols = ("treatment_arm",) if "treatment_arm" in bundle.recordings.columns else ()
     subject_timecourse = engine.aggregate_to_inference_units(
         sliding_norm,
         label_column="bin_rank",
+        passthrough_recording_cols=passthrough_cols,
     )
     subject_timecourse = subject_timecourse.rename(columns={"analysis_label": "bin_rank"})
     # Attach explicit stage label and per-bin vehicle match status onto subject timecourse
@@ -625,7 +825,7 @@ def run_sliding_window_pkpd(
                 return "unmatched_no_vehicle_window_in_stage"
             if "matched" in uniq:
                 return "partial_match"
-            return sorted(uniq)[0] if uniq else "unknown"
+            return min(uniq) if uniq else "unknown"
 
         subj_status = (
             status_work.groupby(["inference_unit_id", "bin_rank"], observed=True)["vehicle_match_status"]
@@ -644,14 +844,16 @@ def run_sliding_window_pkpd(
     subject_kinetics = engine.aggregate_to_inference_units(
         unit_kin_labeled,
         label_column="kinetics_scope",
+        passthrough_recording_cols=passthrough_cols,
     )
+    if "tau_exp_estimable" in subject_kinetics.columns:
+        subject_kinetics = subject_kinetics.rename(
+            columns={"tau_exp_estimable": "estimable_tau_unit_fraction"}
+        )
     _write_pair(out, "subject_pkpd_kinetics", subject_kinetics)
 
     # Subject-level epoch contrasts: baseline vs steady-state drug (late half of drug windows) & late washout
     epoch_work = sliding_norm.copy()
-    epoch_labels: list[str] = []
-    for _, grp in epoch_work.groupby(["recording_id", "unit_id"], sort=False, observed=True):
-        pass
     # Assign steady-state label to the second half of drug windows in each recording
     epoch_work["contrast_epoch"] = epoch_work["pkpd_epoch"]
     for rec_id, r_grp in epoch_work.groupby("recording_id", sort=False, observed=True):
@@ -667,9 +869,54 @@ def run_sliding_window_pkpd(
             epoch_work.loc[late_mask, "contrast_epoch"] = "drug_steady_state"
             epoch_work.loc[early_mask, "contrast_epoch"] = "drug_onset"
 
+    # Collapse sliding windows within each (recording_id, unit_id, contrast_epoch) BEFORE
+    # taking the across-unit recording median, weighting rate/effect columns by valid_duration_s
+    # so shorter partial remainder windows do not receive equal weight to full windows.
+    num_epoch_cols = [
+        c
+        for c in epoch_work.columns
+        if c not in {"recording_id", "unit_id", "contrast_epoch", "event_id", "window_id", "parent_event_id", "pkpd_epoch", "bin_rank"}
+        and pd.api.types.is_numeric_dtype(epoch_work[c])
+        and not pd.api.types.is_bool_dtype(epoch_work[c])
+    ]
+    unit_epoch_rows: list[dict[str, Any]] = []
+    has_vd = "valid_duration_s" in epoch_work.columns
+    for (r_k, u_k, ep_k), e_grp in epoch_work.groupby(
+        ["recording_id", "unit_id", "contrast_epoch"], sort=False, observed=True
+    ):
+        row_out: dict[str, Any] = {
+            "recording_id": str(r_k),
+            "unit_id": str(u_k),
+            "contrast_epoch": str(ep_k),
+        }
+        w_arr = (
+            pd.to_numeric(e_grp["valid_duration_s"], errors="coerce").fillna(0.0).clip(lower=0.0).to_numpy(float)
+            if has_vd
+            else np.ones(len(e_grp), dtype=float)
+        )
+        for col in num_epoch_cols:
+            if col == "firing_rate_hz_baseline":
+                vals_b = pd.to_numeric(e_grp[col], errors="coerce").dropna()
+                row_out[col] = float(vals_b.iloc[0]) if not vals_b.empty else float("nan")
+                continue
+            v_arr = pd.to_numeric(e_grp[col], errors="coerce").to_numpy(float)
+            fin = np.isfinite(v_arr)
+            if not np.any(fin):
+                row_out[col] = float("nan")
+            elif col in {"n_spikes", "valid_duration_s", "declared_duration_s"}:
+                row_out[col] = float(np.sum(v_arr[fin]))
+            else:
+                w_sub = w_arr[fin]
+                if np.sum(w_sub) > 0.0:
+                    row_out[col] = float(np.average(v_arr[fin], weights=w_sub))
+                else:
+                    row_out[col] = float(np.mean(v_arr[fin]))
+        unit_epoch_rows.append(row_out)
+    unit_epoch_df = pd.DataFrame(unit_epoch_rows)
     subject_epochs = engine.aggregate_to_inference_units(
-        epoch_work,
+        unit_epoch_df,
         label_column="contrast_epoch",
+        passthrough_recording_cols=passthrough_cols,
     )
     _write_pair(out, "subject_epoch_summary", subject_epochs)
 
@@ -679,6 +926,11 @@ def run_sliding_window_pkpd(
         contrasts.append(("baseline", "drug_steady_state"))
     if {"baseline", "washout"} <= present_epochs:
         contrasts.append(("baseline", "washout"))
+    strat_cols = tuple(
+        c
+        for c in ("group", "treatment_arm")
+        if c in subject_epochs.columns and subject_epochs[c].astype(str).nunique(dropna=True) > 1
+    )
     contrast_df = (
         engine.paired_contrasts(
             subject_epochs,
@@ -688,6 +940,7 @@ def run_sliding_window_pkpd(
                 for c in ("firing_rate_hz", effect_col, "burst_rate_per_min", "active_entity_fraction")
                 if c in subject_epochs.columns
             ],
+            stratify_by=strat_cols or None,
         )
         if contrasts
         else pd.DataFrame()
@@ -703,6 +956,7 @@ def run_sliding_window_pkpd(
         "min_valid_fraction": float(min_valid_fraction),
         "detrend_method_requested": detrend_method,
         "detrend_method_applied": applied_detrend,
+        "drug_phase": drug_phase,
         "quality_tiers": list(quality_tiers),
         "minimum_n_for_test": minimum_n_for_test,
     }
@@ -727,7 +981,7 @@ def run_sliding_window_pkpd(
         "output_dir": str(out),
         "inference_unit_type": engine.inference_unit_type,
         "detrend_method_applied": applied_detrend,
-        "n_sliding_rows": int(len(sliding_norm)),
+        "n_sliding_rows": len(sliding_norm),
         **vehicle_alignment_audit,
         "figures": figures,
     }
@@ -747,8 +1001,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         default="none",
         choices=("none", "auto", "vehicle_cohort_curve", "baseline_washout_linear", "baseline_washout_loglinear"),
     )
+    parser.add_argument("--vehicle-arm", default="Vehicle", help="Reference control arm name for Vehicle detrending (default: Vehicle)")
+    parser.add_argument("--drug-phase", default=None, help="Isolate a drug phase (or comma-separated per-arm phase names) in multi-dose protocols")
+    parser.add_argument("--quality-tiers", default="SUA_strict,SUA_lenient")
     parser.add_argument("--minimum-n-for-test", type=int, default=6)
     args = parser.parse_args(argv)
+    tiers = tuple(t.strip() for t in str(args.quality_tiers).split(",") if t.strip()) or (
+        "SUA_strict",
+        "SUA_lenient",
+    )
 
     summary = run_sliding_window_pkpd(
         args.derivatives,
@@ -757,6 +1018,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         step_s=args.step_s,
         min_valid_fraction=args.min_valid_fraction,
         detrend_method=args.detrend_method,
+        vehicle_arm=args.vehicle_arm,
+        drug_phase=args.drug_phase,
+        quality_tiers=tiers,
         minimum_n_for_test=args.minimum_n_for_test,
     )
     print(json.dumps(summary, indent=2, ensure_ascii=False))

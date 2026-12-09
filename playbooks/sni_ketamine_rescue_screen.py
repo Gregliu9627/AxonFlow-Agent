@@ -19,17 +19,18 @@ from __future__ import annotations
 
 import argparse
 import json
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 import numpy as np
 import pandas as pd
-
 from maxone_mea.downstream import (
     BaselineAnchor,
     CanonicalMEABundle,
     ExposureClock,
     SubjectInferenceEngine,
+    bh_adjust,
     bundle_lock_path,
     load_canonical_bundle,
     verify_terminal_viability,
@@ -66,9 +67,11 @@ def _canonical_stage_label(
     elif (rec_id, ev_id) in baseline_event_ids or role == "baseline":
         return "baseline"
 
-    # 2) Post-treatment resolution: if explicit_post_label is specified, NEVER merge other drug doses!
+    # 2) Post-treatment resolution: if explicit_post_label is specified (supports comma-separated
+    # per-arm phase names), NEVER merge unselected drug doses!
     if explicit_post_label is not None:
-        if phase == explicit_post_label or cond == explicit_post_label:
+        explicit_post_set = {p.strip() for p in str(explicit_post_label).split(",") if p.strip()}
+        if phase in explicit_post_set or cond in explicit_post_set:
             return "post_treatment"
         return f"unselected_phase:{phase}"
 
@@ -93,6 +96,7 @@ def _compute_recording_network_metrics(
     rec_events: pd.DataFrame,
     excluded_intervals: pd.DataFrame,
     *,
+    baseline_phases: Sequence[str] | None = None,
     sttc_dt_s: float = 0.02,
     sttc_min_spikes: int = 5,
     descriptive_threshold: float = 0.2,
@@ -114,18 +118,21 @@ def _compute_recording_network_metrics(
         if spike_rows
         else pd.DataFrame(columns=["recording_id", "unit_id", "time_s"])
     )
+    ref_phases = sorted({str(p) for p in (baseline_phases or ()) if str(p)})
     net_cfg = {
         "sttc_dt_s": float(sttc_dt_s),
         "sttc_min_spikes": int(sttc_min_spikes),
         "sttc_min_spikes_per_event": int(sttc_min_spikes),
-        "sttc_node_scope": "event",
+        "sttc_min_spikes_total": int(sttc_min_spikes),
+        "sttc_node_scope": "recording",
         "max_pairs": 200_000,
         "bin_s": 0.05,
         "burst_threshold_mad": 3.5,
         "burst_min_duration_s": 0.10,
         "burst_merge_gap_s": 0.15,
         "burst_min_participants": max(2, min(3, len(trains))),
-        "burst_threshold_scope": "event",
+        "burst_threshold_scope": "recording",
+        "burst_reference_phases": ref_phases,
     }
     edges = compute_sttc_edges(
         spikes_df,
@@ -159,6 +166,10 @@ def _compute_recording_network_metrics(
     for col in keep_cols:
         if col not in summary_df.columns:
             summary_df[col] = np.nan
+    if len(trains) < int(net_cfg["burst_min_participants"]):
+        # A recording with <2 curated single units cannot form a >=2-participant network burst;
+        # emit NaN rather than 0.0 so 0/1-SUA slices never dilute multi-slice subject averages.
+        summary_df["network_bursts_per_min"] = np.nan
     return summary_df[keep_cols].copy()
 
 
@@ -248,7 +259,7 @@ def _render_rescue_figure(
             saved.append(str(p))
         plt.close(fig)
         return saved
-    except Exception:
+    except (ImportError, OSError, RuntimeError, ValueError):
         svg_path = fig_dir / f"{stem}.svg"
         svg_path.write_text(
             '<svg xmlns="http://www.w3.org/2000/svg" width="640" height="140">'
@@ -329,29 +340,60 @@ def run_sni_ketamine_rescue_screen(
             entity_column="unit_id",
             window_id_column="event_id",
         )
-        measured["stage_label"] = measured.apply(
-            _canonical_stage_label,
-            axis=1,
-            args=(base_keys, baseline_phase, post_phase),
-        )
+        if measured.empty:
+            measured["stage_label"] = pd.Series(dtype="object")
+        else:
+            measured["stage_label"] = measured.apply(
+                _canonical_stage_label,
+                axis=1,
+                args=(base_keys, baseline_phase, post_phase),
+            )
         unit_parts.append(measured)
         viability_rows.append(
-            verify_terminal_viability(measured, bundle.events, recording_id=rec_id)
+            verify_terminal_viability(
+                measured,
+                bundle.events,
+                recording_id=rec_id,
+                clock=clock,
+                entity_spikes=trains,
+            )
         )
 
+        rec_base_phases = sorted(
+            set(
+                anchor.baseline_events.loc[
+                    anchor.baseline_events["recording_id"].astype(str) == str(rec_id), "phase"
+                ].astype(str)
+            )
+        )
         net_summary = _compute_recording_network_metrics(
             rec_id,
             trains,
             rec_ev,
             clock.excluded_intervals,
+            baseline_phases=rec_base_phases,
         )
         net_parts.append(net_summary)
 
     unit_df = pd.concat(unit_parts, ignore_index=True)
 
-    # Audit per-recording post_treatment event matching so missing or multi-dose hits never merge silently
+    # Audit per-recording post_treatment event matching directly from bundle.events so
+    # reviewed 0-SUA slices still pass stage auditing and missing/multi-dose hits never merge silently.
+    ev_all = bundle.events.copy()
+    if "phase" not in ev_all.columns:
+        ev_all["phase"] = ev_all["condition"]
+    if "role" not in ev_all.columns:
+        ev_all["role"] = ""
+    if ev_all.empty:
+        ev_all["stage_label"] = pd.Series(dtype="object")
+    else:
+        ev_all["stage_label"] = ev_all.apply(
+            _canonical_stage_label,
+            axis=1,
+            args=(base_keys, baseline_phase, post_phase),
+        )
     ev_stage_audit = (
-        unit_df[["recording_id", "event_id", "phase", "stage_label"]]
+        ev_all[["recording_id", "event_id", "phase", "stage_label"]]
         .drop_duplicates()
         .sort_values(["recording_id", "event_id"])
     )
@@ -375,6 +417,11 @@ def run_sni_ketamine_rescue_screen(
                 f"multiple post_treatment events per recording (would conflate doses; pass --post-phase): {multi_post_recs}"
             )
         raise ValueError("Post-treatment phase selection failed per-recording audit: " + "; ".join(detail_parts))
+
+    if unit_df.empty:
+        raise ValueError(
+            "No curated units found across any recording in the bundle for the requested quality_tiers."
+        )
 
     unit_norm = anchor.normalize_features(
         unit_df,
@@ -407,7 +454,7 @@ def run_sni_ketamine_rescue_screen(
     )
 
     # Aggregate recording-level network synchrony onto the exact same stage_label & inference_unit_id
-    stage_Lookup = unit_norm[["recording_id", "event_id", "stage_label"]].drop_duplicates()
+    stage_Lookup = ev_stage_audit[["recording_id", "event_id", "stage_label"]].drop_duplicates()
     net_staged = net_df.merge(stage_Lookup, on=["recording_id", "event_id"], how="left")
     subject_net = engine.aggregate_to_inference_units(
         net_staged,
@@ -419,18 +466,16 @@ def run_sni_ketamine_rescue_screen(
         for c in ("mean_sttc", "median_sttc", "sttc_q95", "network_bursts_per_min")
         if c in subject_net.columns
     ]
+    merge_keys = ["inference_unit_id", "analysis_label"]
+    if "group" in subject_sua.columns and "group" in subject_net.columns:
+        merge_keys.append("group")
+    if arm_column in subject_sua.columns and arm_column in subject_net.columns:
+        merge_keys.append(arm_column)
     subject_df = subject_sua.merge(
-        subject_net[["inference_unit_id", "analysis_label", *net_cols]],
-        on=["inference_unit_id", "analysis_label"],
+        subject_net[[*merge_keys, *net_cols]],
+        on=merge_keys,
         how="left",
     )
-    # Fill NaN synchrony when sparse units yielded 0 STTC pairs so multivariate rescue retains all subjects
-    if "mean_sttc" in subject_df.columns:
-        sttc_valid_frac = float(subject_df["mean_sttc"].notna().mean())
-        if sttc_valid_frac < 1.0:
-            subject_df["mean_sttc_filled"] = subject_df["mean_sttc"].fillna(0.0)
-        else:
-            subject_df["mean_sttc_filled"] = subject_df["mean_sttc"]
     _write_pair(out, "subject_stage_features", subject_df)
 
     # 1. Time-matched Vehicle Difference-in-Differences within disease_group across all candidate/reference arms
@@ -462,10 +507,20 @@ def run_sni_ketamine_rescue_screen(
             did_parts.append(did_res)
     did_df = pd.concat(did_parts, ignore_index=True) if did_parts else pd.DataFrame()
     if not did_df.empty:
+        # Re-apply BH-FDR across the full concatenated multi-arm screening family
+        if "p_value" in did_df.columns:
+            did_df["fdr_q_value"] = bh_adjust(pd.to_numeric(did_df["p_value"], errors="coerce"))
         _write_pair(out, "vehicle_did_contrasts", did_df)
 
     # 2. Multi-dimensional Sham/SNI Disease Axis + Ketamine Rescue + Toxicity Penalty
-    base_subj_rows = subject_df.loc[subject_df["analysis_label"] == "baseline"]
+    # Select trajectory features strictly from baseline rows of the healthy/disease training groups
+    # (zero post-treatment leakage; unrelated third groups cannot drop valid training features).
+    base_train_rows = subject_df.loc[
+        (subject_df["analysis_label"] == "baseline")
+        & subject_df["group"].astype(str).isin([str(healthy_group), str(disease_group)])
+    ]
+    if base_train_rows.empty:
+        base_train_rows = subject_df.loc[subject_df["analysis_label"] == "baseline"]
     candidate_features = [
         c
         for c in (
@@ -473,11 +528,12 @@ def run_sni_ketamine_rescue_screen(
             "burst_rate_per_min",
             "active_entity_fraction",
             "network_bursts_per_min",
-            "mean_sttc_filled",
+            "mean_sttc",
         )
-        if c in subject_df.columns and base_subj_rows[c].notna().all()
+        if c in subject_df.columns
+        and base_train_rows[c].notna().all()
     ]
-    sync_col = "mean_sttc_filled" if "mean_sttc_filled" in candidate_features else None
+    sync_col = "mean_sttc" if "mean_sttc" in subject_df.columns else None
     scores_df, model_info = engine.score_drug_rescue_trajectories(
         subject_df,
         feature_columns=candidate_features,
@@ -496,21 +552,34 @@ def run_sni_ketamine_rescue_screen(
     )
     _write_pair(out, "subject_rescue_scores", scores_df)
 
-    # 3. Compound/Arm-level ranking summary
+    # 3. Compound/Arm-level ranking summary with deterministic 2,000-draw subject-bootstrap 95% CIs
+    boot_rng = np.random.default_rng(20260715)
     ranking_rows: list[dict[str, Any]] = []
-    for (grp_name, arm_name), grp_sub in scores_df.groupby(["group", arm_column], observed=True):
+    for (grp_name, arm_name), grp_sub in scores_df.groupby(["group", arm_column], sort=True, observed=True):
         silenced_n = int(grp_sub["abnormal_flags"].astype(str).str.contains("severe_activity_silencing").sum())
         hypersync_n = int(grp_sub["abnormal_flags"].astype(str).str.contains("pathological_hypersynchrony").sum())
+        raw_vals = pd.to_numeric(grp_sub["rescue_score_raw"], errors="coerce").dropna().to_numpy(float)
+        if len(raw_vals) >= 2:
+            boot_idx = boot_rng.integers(0, len(raw_vals), size=(2000, len(raw_vals)))
+            boot_meds = np.median(raw_vals[boot_idx], axis=1)
+            ci95_low = float(np.percentile(boot_meds, 2.5))
+            ci95_high = float(np.percentile(boot_meds, 97.5))
+        else:
+            ci95_low = float("nan")
+            ci95_high = float("nan")
         ranking_rows.append(
             {
                 "group": str(grp_name),
                 arm_column: str(arm_name),
                 "inference_unit_type": engine.inference_unit_type,
-                "n_subjects": int(len(grp_sub)),
+                "n_subjects": len(grp_sub),
                 "median_rescue_score_raw": float(grp_sub["rescue_score_raw"].median()),
-                "iqr_rescue_score_raw": float(
-                    np.percentile(grp_sub["rescue_score_raw"], 75)
-                    - np.percentile(grp_sub["rescue_score_raw"], 25)
+                "ci95_low_rescue_score_raw": ci95_low,
+                "ci95_high_rescue_score_raw": ci95_high,
+                "iqr_rescue_score_raw": (
+                    float(np.percentile(raw_vals, 75) - np.percentile(raw_vals, 25))
+                    if len(raw_vals) >= 1
+                    else float("nan")
                 ),
                 "median_rescue_score_assay_normalized": (
                     float(grp_sub["rescue_score_assay_normalized"].median())
@@ -560,7 +629,7 @@ def run_sni_ketamine_rescue_screen(
         extra={
             "inference_unit_type": engine.inference_unit_type,
             "n_recordings": len(bundle.recording_ids),
-            "n_scored_subjects": int(len(scores_df)),
+            "n_scored_subjects": len(scores_df),
             "baseline_oof_roc_auc": model_info["baseline_oof_roc_auc"],
             "intervention_rows_in_disease_axis_fit": model_info["intervention_rows_in_disease_axis_fit"],
             "expected_analysis_labels": sorted(set(subject_df["analysis_label"].astype(str))),
@@ -571,7 +640,7 @@ def run_sni_ketamine_rescue_screen(
         "playbook": "sni_ketamine_rescue_screen",
         "output_dir": str(out),
         "inference_unit_type": engine.inference_unit_type,
-        "n_scored_subjects": int(len(scores_df)),
+        "n_scored_subjects": len(scores_df),
         "baseline_oof_roc_auc": model_info["baseline_oof_roc_auc"],
         "figures": figures,
     }
@@ -589,9 +658,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--vehicle-arm", default="Vehicle")
     parser.add_argument("--reference-rescue-arm", default="Ketamine")
     parser.add_argument("--baseline-phase", default=None)
-    parser.add_argument("--post-phase", default=None)
+    parser.add_argument("--post-phase", default=None, help="Explicit post-treatment phase name (or comma-separated per-arm phase names)")
+    parser.add_argument("--quality-tiers", default="SUA_strict,SUA_lenient")
     parser.add_argument("--minimum-n-for-test", type=int, default=6)
     args = parser.parse_args(argv)
+    tiers = tuple(t.strip() for t in str(args.quality_tiers).split(",") if t.strip()) or (
+        "SUA_strict",
+        "SUA_lenient",
+    )
 
     summary = run_sni_ketamine_rescue_screen(
         args.derivatives,
@@ -603,6 +677,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         reference_rescue_arm=args.reference_rescue_arm,
         baseline_phase=args.baseline_phase,
         post_phase=args.post_phase,
+        quality_tiers=tiers,
         minimum_n_for_test=args.minimum_n_for_test,
     )
     print(json.dumps(summary, indent=2, ensure_ascii=False))

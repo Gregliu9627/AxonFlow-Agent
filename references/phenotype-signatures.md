@@ -116,8 +116,13 @@ python -m maxone_mea.bundled_workflows.run_mea_pipeline \
 ```
 
 This command expects previously generated per-recording SUA features, network
-summaries, and vendor MUA rates. To regenerate dependencies and use shared
-waveform plus baseline-activity classes in one execution:
+summaries, and vendor MUA rates. Manual waveform curation is a mandatory
+two-step boundary between `postprocess` and downstream stages:
+
+1. Run through `export-waveform-review` (`mea upstream` or the driver stage),
+   inspect `spike_waveform_review.html`, and export `manual_waveform_review.csv`.
+2. Apply the review via `mea apply-waveform-curation` (or `mea resume`), then
+   run the post-review downstream stages:
 
 ```bash
 python -m maxone_mea.bundled_workflows.run_mea_pipeline \
@@ -125,7 +130,7 @@ python -m maxone_mea.bundled_workflows.run_mea_pipeline \
   --events DERIVATIVES/metadata/events.csv \
   --config maxwell_pharmacology.yaml \
   --output-root DERIVATIVES \
-  --stages postprocess,unit-features,cluster-waveforms-group,cluster-baseline-activity,network,sua-cluster-downstream,phenotype-signatures \
+  --stages unit-features,cluster-waveforms-group,cluster-baseline-activity,network,sua-cluster-downstream,phenotype-signatures \
   --signature-plan PROJECT/signature_plan.yaml \
   --execute
 ```

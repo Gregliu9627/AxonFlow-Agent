@@ -8,25 +8,30 @@ import re
 import shutil
 from pathlib import Path
 
+import maxone_mea
 import numpy as np
 import pandas as pd
 import pytest
 import typer
-
-import maxone_mea
 from maxone_mea.cli import app as cli_app
 from maxone_mea.config import bundled_config_path
-from maxone_mea.downstream import freeze_canonical_bundle
+from maxone_mea.downstream import (
+    ChallengeKineticsExtractor,
+    EvokedResponseExtractor,
+    ExposureClock,
+    bundle_lock_path,
+    freeze_canonical_bundle,
+    load_canonical_bundle,
+)
 from maxone_mea.paths import AUTOMATIC_METRICS_NAME, CURATED_METRICS_NAME, ProjectLayout
+from maxone_mea.provenance import write_run_manifest
 from maxone_mea.waveform_review import SOURCE_METRICS_HASH_COLUMN, metrics_file_sha256
-
 from playbooks import (
     sliding_window_pkpd,
     sni_ketamine_rescue_screen,
     spatial_distance_coupling,
 )
 from scripts import validate_custom_analysis
-
 
 SKILL_ROOT = Path(__file__).resolve().parents[1]
 FLOW_ROOT = SKILL_ROOT.parent / "AxonFlow"
@@ -44,7 +49,7 @@ def _poisson_spikes(rng: np.random.Generator, start_s: float, stop_s: float, rat
 
 def _deterministic_spikes(start_s: float, stop_s: float, rate_hz: float) -> np.ndarray:
     dur = max(0.0, stop_s - start_s)
-    n = int(round(dur * rate_hz))
+    n = round(dur * rate_hz)
     if n <= 0:
         return np.empty(0, dtype=float)
     step = dur / n
@@ -96,7 +101,7 @@ def _write_curated_recording(
     )
     bad_df.to_parquet(layout.artifacts / "bad_intervals.parquet", index=False)
     (layout.artifacts / "artifact_scan_summary.json").write_text(
-        json.dumps({"n_bad_intervals": int(len(bad_df)), "full_recording_scanned": True}) + "\n",
+        json.dumps({"n_bad_intervals": len(bad_df), "full_recording_scanned": True}) + "\n",
         encoding="utf-8",
     )
 
@@ -110,7 +115,7 @@ def _write_curated_recording(
                 "y_um": float(y),
                 "quality_tier": "SUA_strict",
                 "total_duration_s": float(duration_s),
-                "num_spikes": int(len(spikes_by_unit.get(uid, []))),
+                "num_spikes": len(spikes_by_unit.get(uid, [])),
             }
             for idx, (uid, x, y) in enumerate(unit_coords)
         ]
@@ -139,25 +144,31 @@ def _write_curated_recording(
 # 1. Cross-Repo Version Pinning (`2.0.1`) & Deep Documentation Code-Block Audit (#16)
 # --------------------------------------------------------------------------- #
 def test_cross_repo_version_pin_and_deep_markdown_command_audit() -> None:
-    assert maxone_mea.__version__ == "2.0.4"
+    assert maxone_mea.__version__ == "2.0.5"
     req_text = (SKILL_ROOT / "requirements.txt").read_text(encoding="utf-8")
-    assert f"axonflow=={maxone_mea.__version__}" in req_text
+    assert f"axonflow @ git+https://github.com/Gregliu9627/AxonFlow.git@v{maxone_mea.__version__}" in req_text
 
     # Repo A must stay 100% free of AI/Skill artifacts
     assert not (FLOW_ROOT / "SKILL.md").exists()
     assert not (FLOW_ROOT / "agents").exists()
     assert not (FLOW_ROOT / "playbooks").exists()
 
-    # Repo C must NOT fork upstream signal/sorting modules
+    # Repo C must NOT fork upstream signal/sorting modules (ignoring hidden caches/venvs)
+    def _non_hidden(paths):
+        return [
+            p for p in paths
+            if not any(part.startswith(".") for part in p.relative_to(SKILL_ROOT).parts)
+        ]
+
     for forbidden_fork in ("preprocessing.py", "sorting.py", "artifacts.py", "drift_audit.py", "stim_blanking.py"):
-        assert list(SKILL_ROOT.rglob(forbidden_fork)) == []
+        assert _non_hidden(SKILL_ROOT.rglob(forbidden_fork)) == []
 
     # Collect registered `mea` CLI subcommands
     click_group = typer.main.get_command(cli_app)
     registered_cmds = set(click_group.commands.keys())
 
     # Audit EVERY Markdown file in Repo C (`SKILL.md`, `README.md`, and all `references/*.md`)
-    md_files = sorted(SKILL_ROOT.rglob("*.md"))
+    md_files = sorted(_non_hidden(SKILL_ROOT.rglob("*.md")))
     assert len(md_files) >= 9
     forbidden_legacy_tokens = (
         "scripts/pipeline",
@@ -170,6 +181,7 @@ def test_cross_repo_version_pin_and_deep_markdown_command_audit() -> None:
         "axonflow==2.0.1",
         "axonflow==2.0.2",
         "axonflow==2.0.3",
+        "axonflow==2.0.4",
     )
     for md_path in md_files:
         content = md_path.read_text(encoding="utf-8")
@@ -181,10 +193,24 @@ def test_cross_repo_version_pin_and_deep_markdown_command_audit() -> None:
             target = (md_path.parent / rel).resolve()
             assert target.exists(), f"Broken link in {md_path}: {rel} -> {target}"
 
-        # Check bash code blocks for `mea <subcmd>`, `python -m <mod>`, `$SKILL_DIR/<rel>`, and `--config <yaml>`
+        # Check bash code blocks for `mea <subcmd>`, CLI `--options`, `python -m <mod>`, `$SKILL_DIR/<rel>`, and `--config <yaml>`
         for block in re.findall(r"```bash\n(.*?)```", content, flags=re.DOTALL):
-            for subcmd in re.findall(r"(?:^|\n)\s*mea\s+([a-zA-Z0-9_-]+)", block):
-                assert subcmd in registered_cmds, f"Unknown `mea {subcmd}` in {md_path}"
+            joined_lines = re.sub(r"\\\n\s*", " ", block)
+            for line in joined_lines.splitlines():
+                m_cmd = re.match(r"^\s*mea\s+([a-zA-Z0-9_-]+)(.*)$", line)
+                if m_cmd:
+                    subcmd = m_cmd.group(1)
+                    rest = m_cmd.group(2)
+                    assert subcmd in registered_cmds, f"Unknown `mea {subcmd}` in {md_path}"
+                    cmd_obj = click_group.commands[subcmd]
+                    allowed_opts = set()
+                    for param in getattr(cmd_obj, "params", ()):
+                        allowed_opts.update(getattr(param, "opts", ()))
+                        allowed_opts.update(getattr(param, "secondary_opts", ()))
+                    for opt in re.findall(r"(?<!\S)(--[a-zA-Z][a-zA-Z0-9_-]*)", rest):
+                        assert opt in allowed_opts, (
+                            f"Unknown option {opt!r} for `mea {subcmd}` in {md_path} (allowed: {sorted(allowed_opts)})"
+                        )
             for mod_name in re.findall(r"python\s+-m\s+([a-zA-Z0-9_.]+)", block):
                 importlib.import_module(mod_name)
             for skill_rel in re.findall(r'(?:\$SKILL_DIR|SKILL_DIR)/([a-zA-Z0-9_./-]+)', block):
@@ -988,3 +1014,1140 @@ def test_pkpd_fractional_baselines_90_100_105_120s_nonconstant_trajectory_and_du
     dup_issues = [i for i in issues_dup if i["code"] == "DUPLICATE_STAGE_WINDOW_BIN"]
     assert dup_issues, f"Expected DUPLICATE_STAGE_WINDOW_BIN, got {issues_dup}"
     assert "d1" in dup_issues[0]["message"]
+
+
+# --------------------------------------------------------------------------- #
+# 9. v2.0.4 Full Audit Remediation: Validator Negative & Positive Controls
+# --------------------------------------------------------------------------- #
+def test_validator_v204_negative_and_positive_controls(tmp_path: Path) -> None:
+    deriv = tmp_path / "deriv_val"
+    (deriv / "metadata").mkdir(parents=True)
+    coords = [("u1", 10.0, 10.0), ("u2", 80.0, 20.0), ("u_silent", 400.0, 300.0)]
+    rec_rows, ev_rows = [], []
+    pulses_by_rec: dict[str, pd.DataFrame] = {}
+
+    for rid in ("r01", "r02", "r03"):
+        rec_rows.append(
+            {
+                "recording_id": rid,
+                "recording_path": f"/arch/{rid}.h5",
+                "experimental_unit_id": rid,
+                "subject_id": rid,
+                "group": "WT",
+            }
+        )
+        ev_rows.extend(
+            [
+                {"recording_id": rid, "event_id": "e_base", "phase": "baseline", "condition": "ACSF", "role": "baseline", "start_s": 0.0, "stop_s": 30.0},
+                {"recording_id": rid, "event_id": "e_stim", "phase": "stim", "condition": "Stim", "role": "drug", "start_s": 30.0, "stop_s": 60.0},
+                {"recording_id": rid, "event_id": "e_kcl", "phase": "high_k", "condition": "KCl", "role": "viability_positive_control", "start_s": 60.0, "stop_s": 120.0},
+            ]
+        )
+        p_times = np.arange(31.0, 59.0, 2.0)
+        pulses_by_rec[rid] = pd.DataFrame(
+            [
+                {"recording_id": rid, "pulse_time_s": float(t), "blank_before_ms": 0.2, "blank_after_ms": 1.5}
+                for t in p_times
+            ]
+        )
+        sp_u1 = np.sort(
+            np.concatenate(
+                [
+                    _deterministic_spikes(0.0, 30.0, 2.0),
+                    p_times + 0.006,
+                    _deterministic_spikes(60.0, 70.0, 15.0),
+                ]
+            )
+        )
+        sp_u2 = np.sort(
+            np.concatenate(
+                [
+                    _deterministic_spikes(0.0, 30.0, 2.0),
+                    _deterministic_spikes(30.0, 60.0, 2.0),
+                    _deterministic_spikes(60.0, 70.0, 12.0),
+                ]
+            )
+        )
+        _write_curated_recording(
+            deriv,
+            rid,
+            coords,
+            {"u1": sp_u1, "u2": sp_u2, "u_silent": np.empty(0, dtype=float)},
+            duration_s=120.0,
+        )
+    pd.DataFrame(rec_rows).to_csv(deriv / "metadata" / "recordings.csv", index=False)
+    pd.DataFrame(ev_rows).to_csv(deriv / "metadata" / "events.csv", index=False)
+    freeze_canonical_bundle(deriv, sorter="kilosort4")
+
+    # Positive control: EvokedResponseExtractor + ChallengeKineticsExtractor + non-graph `source` column
+    bundle = load_canonical_bundle(deriv, verify_hashes=True)
+    valid_out = tmp_path / "valid_evoked_and_challenge"
+    valid_out.mkdir(parents=True)
+    psth_parts, emet_parts, esum_parts = [], [], []
+    ctc_parts, ckin_parts, csum_parts = [], [], []
+    rate_parts = []
+    subj_rows = []
+    for rid in bundle.recording_ids:
+        trains = bundle.unit_spike_trains(rid)
+        rec_ev = bundle.events.loc[bundle.events["recording_id"] == rid].copy()
+        clk = ExposureClock(rid, 120.0, pulses=pulses_by_rec[rid])
+        meas = clk.measure_spike_trains(trains, rec_ev)
+        meas["source"] = "sorted_sua"  # non-graph provenance column
+        rate_parts.append(meas)
+
+        ev_ext = EvokedResponseExtractor(rid, 120.0)
+        psth_df, emet_df, esum_df = ev_ext.extract(trains, pulses_by_rec[rid], rec_ev)
+        psth_parts.append(psth_df)
+        emet_parts.append(emet_df)
+        esum_parts.append(esum_df)
+
+        ch_ext = ChallengeKineticsExtractor(clk, bin_s=10.0)
+        ctc_df, ckin_df, csum_df = ch_ext.extract(trains, rec_ev)
+        ctc_parts.append(ctc_df)
+        ckin_parts.append(ckin_df)
+        csum_parts.append(csum_df)
+
+        for ph in ("baseline", "stim", "high_k"):
+            subj_rows.append(
+                {
+                    "inference_unit_id": rid,
+                    "inference_unit_type": "subject_id",
+                    "group": "WT",
+                    "analysis_label": ph,
+                    "firing_rate_hz": 2.0,
+                    "source": "canonical_bundle",
+                }
+            )
+
+    pd.concat(rate_parts, ignore_index=True).to_parquet(valid_out / "unit_event_rates.parquet", index=False)
+    pd.concat(psth_parts, ignore_index=True).to_parquet(valid_out / "evoked_psth.parquet", index=False)
+    pd.concat(emet_parts, ignore_index=True).to_parquet(valid_out / "evoked_unit_metrics.parquet", index=False)
+    pd.concat(esum_parts, ignore_index=True).to_parquet(valid_out / "evoked_phase_summary.parquet", index=False)
+    pd.concat(ctc_parts, ignore_index=True).to_parquet(valid_out / "challenge_timecourse.parquet", index=False)
+    pd.concat(ckin_parts, ignore_index=True).to_parquet(valid_out / "challenge_unit_kinetics.parquet", index=False)
+    pd.concat(csum_parts, ignore_index=True).to_parquet(valid_out / "challenge_rec_summary.parquet", index=False)
+    pd.DataFrame(subj_rows).to_parquet(valid_out / "subject_summary.parquet", index=False)
+    write_run_manifest(
+        valid_out / "run_manifest.json",
+        command="playbook:evoked-challenge-test",
+        inputs=[bundle_lock_path(deriv)],
+        config={"minimum_n_for_test": 6},
+        extra={"expected_analysis_labels": ["baseline", "high_k", "stim"]},
+    )
+    ok_pos, issues_pos = validate_custom_analysis.validate_custom_analysis_dir(valid_out, deriv)
+    assert ok_pos is True and issues_pos == [], f"Valid evoked/challenge outputs failed validator: {issues_pos}"
+
+    # Negative Control 1: 1-row summary inferential table with n_pairs=120 > n_subjects=3 (no unit_id column!)
+    bad_summary_pseudo = tmp_path / "bad_summary_pseudo"
+    shutil.copytree(valid_out, bad_summary_pseudo)
+    pd.DataFrame([{"endpoint": "firing_rate_hz", "n_pairs": 120, "p_value": 1e-6}]).to_parquet(
+        bad_summary_pseudo / "summary_stats.parquet", index=False
+    )
+    ok_1, issues_1 = validate_custom_analysis.validate_custom_analysis_dir(bad_summary_pseudo, deriv)
+    assert not ok_1 and any(i["code"] == "PSEUDOREPLICATION_VIOLATION" for i in issues_1)
+
+    # Negative Control 2: regex alias `pval` with unit_id AND underpowered finite `p_primary` (n_obs=3 < 6)
+    bad_alias = tmp_path / "bad_alias"
+    shutil.copytree(valid_out, bad_alias)
+    pd.DataFrame([{"recording_id": "r01", "unit_id": "u1", "pval": 0.002}]).to_parquet(
+        bad_alias / "alias_unit_p.parquet", index=False
+    )
+    pd.DataFrame([{"endpoint": "firing_rate_hz", "n_obs": 3, "p_primary": 0.03}]).to_parquet(
+        bad_alias / "underpowered_stats.parquet", index=False
+    )
+    ok_2, issues_2 = validate_custom_analysis.validate_custom_analysis_dir(bad_alias, deriv)
+    codes_2 = {i["code"] for i in issues_2}
+    assert not ok_2 and {"PSEUDOREPLICATION_VIOLATION", "UNDERPOWERED_PVALUE_REPORTED"} <= codes_2
+
+    # Negative Control 3: corrupt table hidden inside a subdirectory (`subtables/bad_stats.parquet`)
+    bad_subdir = tmp_path / "bad_subdir"
+    shutil.copytree(valid_out, bad_subdir)
+    (bad_subdir / "subtables").mkdir()
+    pd.DataFrame([{"endpoint": "firing_rate_hz", "n_subjects": 50, "fdr": 0.01}]).to_parquet(
+        bad_subdir / "subtables" / "bad_stats.parquet", index=False
+    )
+    ok_3, issues_3 = validate_custom_analysis.validate_custom_analysis_dir(bad_subdir, deriv)
+    assert not ok_3 and any(i["code"] == "PSEUDOREPLICATION_VIOLATION" for i in issues_3)
+
+    # Negative Control 4: bare `source` column no longer bypasses MISSING_PROTOCOL_RECORDINGS
+    bad_source_bypass = tmp_path / "bad_source_bypass"
+    shutil.copytree(valid_out, bad_source_bypass)
+    rates_src = pd.read_parquet(bad_source_bypass / "unit_event_rates.parquet")
+    rates_src.loc[rates_src["recording_id"] != "r03"].to_parquet(
+        bad_source_bypass / "unit_event_rates.parquet", index=False
+    )
+    ok_4, issues_4 = validate_custom_analysis.validate_custom_analysis_dir(bad_source_bypass, deriv)
+    assert not ok_4 and any(i["code"] == "MISSING_PROTOCOL_RECORDINGS" for i in issues_4)
+
+    # Negative Control 5: firing-rate arithmetic mismatch (`firing_rate_hz != n_spikes / valid_duration_s`)
+    bad_arith = tmp_path / "bad_arith"
+    shutil.copytree(valid_out, bad_arith)
+    rates_bad = pd.read_parquet(bad_arith / "unit_event_rates.parquet")
+    rates_bad.loc[0, "firing_rate_hz"] = 999.0
+    rates_bad.to_parquet(bad_arith / "unit_event_rates.parquet", index=False)
+    ok_5, issues_5 = validate_custom_analysis.validate_custom_analysis_dir(bad_arith, deriv)
+    assert not ok_5 and any(i["code"] == "FIRING_RATE_ARITHMETIC_MISMATCH" for i in issues_5)
+
+
+# --------------------------------------------------------------------------- #
+# 10. v2.0.4 Full Audit Remediation: Playbooks 1, 2, 3 Hardening
+# --------------------------------------------------------------------------- #
+def test_playbooks_v204_audit_remediations(tmp_path: Path) -> None:
+    # Playbook 2 unit checks: anchored mono-exponential tau fit recovers known tau and rejects noise
+    t_grid = np.arange(5.0, 180.0, 10.0)
+    y_clean = -1.5 * (1.0 - np.exp(-t_grid / 35.0))
+    tau_est = sliding_window_pkpd._fit_mono_exponential_tau(t_grid, y_clean)
+    assert tau_est == pytest.approx(35.0, abs=2.0)
+
+    rng = np.random.default_rng(77)
+    tau_noise = sliding_window_pkpd._fit_mono_exponential_tau(t_grid, rng.normal(0.0, 0.02, size=len(t_grid)))
+    assert np.isnan(tau_noise)
+
+    # Playbook 3 unit check: exponential decay constant `lambda_decay_um` recovery
+    d_grid = np.array([40.0, 100.0, 200.0, 350.0, 500.0, 800.0])
+    c_grid = 0.8 * np.exp(-d_grid / 300.0)
+    lam_est = spatial_distance_coupling._estimate_exponential_decay_lambda_um(d_grid, c_grid)
+    assert lam_est == pytest.approx(300.0, abs=15.0)
+
+    # Playbook 1: honest NaN mean_sttc (no mean_sttc_filled) + transient 10s High-K+ viability pass
+    deriv_p1 = tmp_path / "deriv_p1_viab"
+    (deriv_p1 / "metadata").mkdir(parents=True)
+    rec_rows_1, ev_rows_1 = [], []
+    coords_1 = [("u1", 10.0, 10.0), ("u2", 60.0, 10.0)]
+    for grp, arm, prefix in (("Sham", "Vehicle", "sh"), ("SNI", "Vehicle", "sv"), ("SNI", "ToxicSilencer", "st")):
+        for idx in range(1, 4):
+            rid = f"{prefix}_{idx}"
+            rec_rows_1.append(
+                {
+                    "recording_id": rid,
+                    "recording_path": f"/arch/{rid}.h5",
+                    "experimental_unit_id": rid,
+                    "subject_id": rid,
+                    "group": grp,
+                    "treatment_arm": arm,
+                }
+            )
+            ev_rows_1.extend(
+                [
+                    {"recording_id": rid, "event_id": "e1", "phase": "baseline", "condition": "ACSF", "role": "baseline", "start_s": 0.0, "stop_s": 60.0},
+                    {"recording_id": rid, "event_id": "e2", "phase": "drug_post", "condition": arm, "role": "drug", "start_s": 60.0, "stop_s": 120.0},
+                    {"recording_id": rid, "event_id": "e3", "phase": "high_k", "condition": "KCl", "role": "viability_positive_control", "start_s": 120.0, "stop_s": 240.0},
+                ]
+            )
+            b_hz = 2.0 if grp == "Sham" else 8.0
+            p_hz = 0.0 if arm == "ToxicSilencer" else b_hz
+            # Transient 10s High-K+ burst [120, 130) followed by 110s depolarization block [130, 240)
+            kcl_burst = _deterministic_spikes(120.0, 130.0, 15.0)
+            tr = {
+                "u1": np.concatenate([_deterministic_spikes(0, 60, b_hz), _deterministic_spikes(60, 120, p_hz), kcl_burst]),
+                "u2": np.concatenate([_deterministic_spikes(0, 60, b_hz), _deterministic_spikes(60, 120, p_hz), kcl_burst]),
+            }
+            _write_curated_recording(deriv_p1, rid, coords_1, tr, duration_s=240.0)
+    pd.DataFrame(rec_rows_1).to_csv(deriv_p1 / "metadata" / "recordings.csv", index=False)
+    pd.DataFrame(ev_rows_1).to_csv(deriv_p1 / "metadata" / "events.csv", index=False)
+    freeze_canonical_bundle(deriv_p1, sorter="kilosort4")
+
+    out_p1 = tmp_path / "out_p1"
+    sni_ketamine_rescue_screen.run_sni_ketamine_rescue_screen(deriv_p1, out_p1, minimum_n_for_test=3)
+    subj_p1 = pd.read_parquet(out_p1 / "subject_stage_features.parquet")
+    assert "mean_sttc_filled" not in subj_p1.columns
+    tox_post = subj_p1.loc[
+        (subj_p1["treatment_arm"] == "ToxicSilencer") & (subj_p1["analysis_label"] == "post_treatment")
+    ]
+    assert tox_post["mean_sttc"].isna().all()
+    viab_p1 = pd.read_parquet(out_p1 / "terminal_viability_audit.parquet")
+    assert (viab_p1["viability_status"] == "VIABLE_COUPLED").all()
+    assert (viab_p1["viability_measurement_mode"] == "sliding_10s_peak").all()
+
+    # Playbook 2: multi-dose guard (`--drug-phase`) + per-group factorial `vehicle_cohort_curve`
+    deriv_p2 = tmp_path / "deriv_p2_fact"
+    (deriv_p2 / "metadata").mkdir(parents=True)
+    rec_rows_2, ev_rows_2 = [], []
+    # Sham Vehicle decays 10 -> 8 Hz; SNI Vehicle decays 10 -> 4 Hz; each group's Drug matches its OWN group's Vehicle!
+    for grp, veh_post_hz in (("Sham", 8.0), ("SNI", 4.0)):
+        for arm in ("Vehicle", "Drug"):
+            for idx in range(1, 3):
+                rid = f"{grp}_{arm}_{idx}"
+                rec_rows_2.append(
+                    {
+                        "recording_id": rid,
+                        "recording_path": f"/arch/{rid}.h5",
+                        "experimental_unit_id": rid,
+                        "subject_id": rid,
+                        "group": grp,
+                        "treatment_arm": arm,
+                    }
+                )
+                ev_rows_2.extend(
+                    [
+                        {"recording_id": rid, "event_id": "e1", "phase": "baseline", "condition": "ACSF", "role": "baseline", "start_s": 0.0, "stop_s": 60.0},
+                        {"recording_id": rid, "event_id": "e2", "phase": "dose_low", "condition": arm, "role": "drug", "start_s": 60.0, "stop_s": 120.0},
+                        {"recording_id": rid, "event_id": "e3", "phase": "dose_high", "condition": arm, "role": "drug", "start_s": 120.0, "stop_s": 180.0},
+                    ]
+                )
+                sp = np.concatenate(
+                    [
+                        _deterministic_spikes(0, 60, 10.0),
+                        _deterministic_spikes(60, 120, veh_post_hz),
+                        _deterministic_spikes(120, 180, veh_post_hz),
+                    ]
+                )
+                _write_curated_recording(deriv_p2, rid, coords_1, {"u1": sp, "u2": sp}, duration_s=180.0)
+    pd.DataFrame(rec_rows_2).to_csv(deriv_p2 / "metadata" / "recordings.csv", index=False)
+    pd.DataFrame(ev_rows_2).to_csv(deriv_p2 / "metadata" / "events.csv", index=False)
+    freeze_canonical_bundle(deriv_p2, sorter="kilosort4")
+
+    # Multi-dose without `--drug-phase` MUST raise ValueError
+    with pytest.raises(ValueError, match="multiple distinct drug phases"):
+        sliding_window_pkpd.run_sliding_window_pkpd(deriv_p2, tmp_path / "out_p2_fail", window_s=30.0)
+
+    # With `drug_phase="dose_low"` and `detrend_method="vehicle_cohort_curve"`, BOTH Sham:Drug and SNI:Drug yield 0.0 adjusted shift!
+    out_p2 = tmp_path / "out_p2_ok"
+    sliding_window_pkpd.run_sliding_window_pkpd(
+        deriv_p2, out_p2, window_s=30.0, step_s=30.0, detrend_method="vehicle_cohort_curve", drug_phase="dose_low", minimum_n_for_test=3
+    )
+    tc_p2 = pd.read_parquet(out_p2 / "unit_sliding_pkpd_timecourse.parquet")
+    drug_rows_p2 = tc_p2.loc[tc_p2["pkpd_epoch"] == "drug"]
+    np.testing.assert_allclose(
+        drug_rows_p2["firing_rate_hz_vehicle_adjusted_log2fc"].to_numpy(float), 0.0, atol=1e-6
+    )
+
+    # Playbook 3: `main_channel_x_um`/`y_um` fallback & `min_pair_distance_um=15.0` exclusion
+    deriv_p3 = tmp_path / "deriv_p3_geom"
+    (deriv_p3 / "metadata").mkdir(parents=True)
+    rid = "sp_geom"
+    layout = ProjectLayout(deriv_p3, rid, "kilosort4")
+    for folder in (layout.qc, layout.artifacts, layout.sua, layout.features, layout.lfp):
+        folder.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame([{"channel_id": "0", "x_um": 0.0, "y_um": 0.0, "is_good": True}]).to_parquet(
+        layout.artifacts / "channel_qc_effective.parquet", index=False
+    )
+    pd.DataFrame(columns=["recording_id", "channel_id", "start_s", "stop_s", "reason", "source"]).to_parquet(
+        layout.artifacts / "bad_intervals.parquet", index=False
+    )
+    (layout.artifacts / "artifact_scan_summary.json").write_text(
+        json.dumps({"n_bad_intervals": 0, "full_recording_scanned": True}) + "\n", encoding="utf-8"
+    )
+    sp_sync = _deterministic_spikes(0.0, 60.0, 4.0)
+    # u_dup_a & u_dup_b are 5 um apart (< 15 um); u_short is 80 um away; u_long is 700 um away
+    auto_m = pd.DataFrame(
+        [
+            {"recording_id": rid, "unit_id": "u_dup_a", "main_channel_x_um": 100.0, "main_channel_y_um": 100.0, "quality_tier": "SUA_strict", "total_duration_s": 60.0, "num_spikes": len(sp_sync)},
+            {"recording_id": rid, "unit_id": "u_dup_b", "main_channel_x_um": 105.0, "main_channel_y_um": 100.0, "quality_tier": "SUA_strict", "total_duration_s": 60.0, "num_spikes": len(sp_sync)},
+            {"recording_id": rid, "unit_id": "u_short", "main_channel_x_um": 180.0, "main_channel_y_um": 100.0, "quality_tier": "SUA_strict", "total_duration_s": 60.0, "num_spikes": len(sp_sync)},
+            {"recording_id": rid, "unit_id": "u_long", "main_channel_x_um": 800.0, "main_channel_y_um": 100.0, "quality_tier": "SUA_strict", "total_duration_s": 60.0, "num_spikes": len(sp_sync)},
+        ]
+    )
+    auto_p = layout.sua / AUTOMATIC_METRICS_NAME
+    auto_m.to_parquet(auto_p, index=False)
+    cur_m = auto_m.copy()
+    cur_m[SOURCE_METRICS_HASH_COLUMN] = metrics_file_sha256(auto_p)
+    cur_m.to_parquet(layout.sua / CURATED_METRICS_NAME, index=False)
+    pd.concat(
+        [pd.DataFrame({"recording_id": rid, "unit_id": u, "time_s": sp_sync}) for u in ("u_dup_a", "u_dup_b", "u_short", "u_long")],
+        ignore_index=True,
+    ).to_parquet(layout.features / "sorted_unit_spikes.parquet", index=False)
+    pd.DataFrame(
+        [{"recording_id": rid, "recording_path": "/arch/sp.h5", "experimental_unit_id": rid, "subject_id": rid, "group": "WT"}]
+    ).to_csv(deriv_p3 / "metadata" / "recordings.csv", index=False)
+    pd.DataFrame(
+        [{"recording_id": rid, "event_id": "e1", "phase": "baseline", "condition": "ACSF", "role": "baseline", "start_s": 0.0, "stop_s": 60.0}]
+    ).to_csv(deriv_p3 / "metadata" / "events.csv", index=False)
+    freeze_canonical_bundle(deriv_p3, sorter="kilosort4")
+
+    out_p3 = tmp_path / "out_p3"
+    spatial_distance_coupling.run_spatial_distance_coupling(deriv_p3, out_p3, min_pair_distance_um=15.0)
+    edges_p3 = pd.read_parquet(out_p3 / "pairwise_distance_sttc_edges.parquet")
+    dup_edge = edges_p3.loc[
+        ((edges_p3["source"] == "u_dup_a") & (edges_p3["target"] == "u_dup_b"))
+        | ((edges_p3["source"] == "u_dup_b") & (edges_p3["target"] == "u_dup_a"))
+    ]
+    assert len(dup_edge) == 1
+    assert dup_edge.iloc[0]["distance_bin"] == "excluded_near_zero_distance"
+    rec_sum_p3 = pd.read_parquet(out_p3 / "recording_spatial_coupling_summary.parquet")
+    # 6 total pairs minus 1 near-zero pair = 5 estimable pairs
+    assert int(rec_sum_p3.loc[0, "n_estimable_pairs"]) == 5
+    assert "lambda_decay_um" in rec_sum_p3.columns
+    assert "long_range_mean_distance_um" in rec_sum_p3.columns
+
+
+# --------------------------------------------------------------------------- #
+# 11. v2.0.4 Deep Re-Audit Fixes: Playbooks 1–3 & Exit Validator Hardening
+# --------------------------------------------------------------------------- #
+def test_v204_deep_reaudit_playbooks_and_validator_hardening(tmp_path: Path) -> None:
+    # A) Playbook 3: deterministic 4,000-pair cap + unbiased nonlinear exponential decay with <=0 noise tail
+    rng = np.random.default_rng(202607)
+    d_large = rng.uniform(30.0, 1500.0, size=6000)
+    v_large = 0.5 * np.exp(-d_large / 300.0) + rng.normal(0.0, 0.05, size=6000)
+    s1 = spatial_distance_coupling._estimate_spatial_decay_slope_per_mm(d_large, v_large)
+    s2 = spatial_distance_coupling._estimate_spatial_decay_slope_per_mm(d_large, v_large)
+    assert np.isfinite(s1) and s1 == s2 and s1 < 0.0
+
+    d_tail = np.array([40.0, 80.0, 140.0, 220.0, 320.0, 480.0, 750.0, 1000.0, 1300.0, 1600.0])
+    c_tail = 0.65 * np.exp(-d_tail / 250.0)
+    c_tail[-4:] = np.array([0.02, 0.0, -0.02, -0.01])  # zero/negative long-range noise must NOT be trimmed
+    lam_tail = spatial_distance_coupling._estimate_exponential_decay_lambda_um(d_tail, c_tail)
+    assert lam_tail == pytest.approx(250.0, abs=45.0)
+
+    # Playbook 3: sequential coordinate fallback (u1 via x_um/y_um, u2 via main_channel_x_um/y_um)
+    deriv_coord = tmp_path / "deriv_coord"
+    (deriv_coord / "metadata").mkdir(parents=True)
+    lay_c = ProjectLayout(deriv_coord, "rc1", "kilosort4")
+    for folder in (lay_c.qc, lay_c.artifacts, lay_c.sua, lay_c.features):
+        folder.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame([{"channel_id": "0", "x_um": 0.0, "y_um": 0.0, "is_good": True}]).to_parquet(
+        lay_c.artifacts / "channel_qc_effective.parquet", index=False
+    )
+    pd.DataFrame(columns=["recording_id", "channel_id", "start_s", "stop_s", "reason", "source"]).to_parquet(
+        lay_c.artifacts / "bad_intervals.parquet", index=False
+    )
+    (lay_c.artifacts / "artifact_scan_summary.json").write_text('{"n_bad_intervals": 0, "full_recording_scanned": true}\n', encoding="utf-8")
+    sp_c = _deterministic_spikes(0.0, 60.0, 3.0)
+    auto_c = pd.DataFrame(
+        [
+            {"recording_id": "rc1", "unit_id": "u1", "x_um": 10.0, "y_um": 20.0, "main_channel_x_um": np.nan, "main_channel_y_um": np.nan, "quality_tier": "SUA_strict", "total_duration_s": 60.0, "num_spikes": len(sp_c)},
+            {"recording_id": "rc1", "unit_id": "u2", "x_um": np.nan, "y_um": np.nan, "main_channel_x_um": 210.0, "main_channel_y_um": 20.0, "quality_tier": "SUA_strict", "total_duration_s": 60.0, "num_spikes": len(sp_c)},
+        ]
+    )
+    auto_c_p = lay_c.sua / AUTOMATIC_METRICS_NAME
+    auto_c.to_parquet(auto_c_p, index=False)
+    cur_c = auto_c.copy()
+    cur_c[SOURCE_METRICS_HASH_COLUMN] = metrics_file_sha256(auto_c_p)
+    cur_c.to_parquet(lay_c.sua / CURATED_METRICS_NAME, index=False)
+    pd.concat([pd.DataFrame({"recording_id": "rc1", "unit_id": u, "time_s": sp_c}) for u in ("u1", "u2")], ignore_index=True).to_parquet(
+        lay_c.features / "sorted_unit_spikes.parquet", index=False
+    )
+    pd.DataFrame([{"recording_id": "rc1", "recording_path": "/arch/rc1.h5", "experimental_unit_id": "rc1", "subject_id": "rc1", "group": "WT"}]).to_csv(
+        deriv_coord / "metadata" / "recordings.csv", index=False
+    )
+    pd.DataFrame([{"recording_id": "rc1", "event_id": "e1", "phase": "baseline", "condition": "ACSF", "role": "baseline", "start_s": 0.0, "stop_s": 60.0}]).to_csv(
+        deriv_coord / "metadata" / "events.csv", index=False
+    )
+    bundle_c = freeze_canonical_bundle(deriv_coord, sorter="kilosort4")
+    coords_res = spatial_distance_coupling._resolve_unit_coordinates_um(bundle_c, "rc1", cur_c).set_index("unit_id")
+    assert coords_res.loc["u1", "x_um"] == pytest.approx(10.0)
+    assert coords_res.loc["u2", "x_um"] == pytest.approx(210.0)
+
+    # B) Playbook 2: overlapping-window exact protocol baseline anchor, NaN plateau_iqr with 1 late bin,
+    #    estimable_tau_unit_fraction, and factorial `auto` Vehicle coverage guard
+    deriv_pk = tmp_path / "deriv_pk_deep"
+    (deriv_pk / "metadata").mkdir(parents=True)
+    coords_2 = [("u1", 10.0, 10.0), ("u2", 60.0, 10.0)]
+    rec_pk, ev_pk = [], []
+    for grp, arm in (("Sham", "Vehicle"), ("Sham", "Drug"), ("SNI", "Drug")):
+        for idx in range(1, 3):
+            rid = f"{grp}_{arm}_{idx}"
+            rec_pk.append({"recording_id": rid, "recording_path": f"/arch/{rid}.h5", "experimental_unit_id": rid, "subject_id": rid, "group": grp, "treatment_arm": arm})
+            ev_pk.extend(
+                [
+                    {"recording_id": rid, "event_id": "e1", "phase": "baseline", "condition": "ACSF", "role": "baseline", "start_s": 0.0, "stop_s": 60.0},
+                    {"recording_id": rid, "event_id": "e2", "phase": "drug_main", "condition": arm, "role": "drug", "start_s": 60.0, "stop_s": 90.0},
+                ]
+            )
+            # Non-uniform baseline: 10 Hz in [0, 30), 2 Hz in [30, 60) -> exact protocol baseline = 6.0 Hz!
+            sp = np.concatenate([_deterministic_spikes(0.0, 30.0, 10.0), _deterministic_spikes(30.0, 60.0, 2.0), _deterministic_spikes(60.0, 90.0, 3.0)])
+            _write_curated_recording(deriv_pk, rid, coords_2, {"u1": sp, "u2": sp}, duration_s=90.0)
+    pd.DataFrame(rec_pk).to_csv(deriv_pk / "metadata" / "recordings.csv", index=False)
+    pd.DataFrame(ev_pk).to_csv(deriv_pk / "metadata" / "events.csv", index=False)
+    freeze_canonical_bundle(deriv_pk, sorter="kilosort4")
+
+    # Factorial design where SNI lacks Vehicle:
+    # - detrend_method="auto" safely falls back to "none" (never borrows Sham Vehicle for SNI)
+    # - explicit detrend_method="vehicle_cohort_curve" isolates SNI as unmatched_no_vehicle_group (NaN adjusted log2FC)
+    auto_res = sliding_window_pkpd.run_sliding_window_pkpd(
+        deriv_pk, tmp_path / "out_pk_auto_safe", window_s=30.0, step_s=15.0, detrend_method="auto"
+    )
+    assert auto_res["detrend_method_applied"] == "none"
+    out_pk_veh = tmp_path / "out_pk_veh_isolated"
+    sliding_window_pkpd.run_sliding_window_pkpd(
+        deriv_pk, out_pk_veh, window_s=30.0, step_s=15.0, detrend_method="vehicle_cohort_curve"
+    )
+    tc_veh = pd.read_parquet(out_pk_veh / "unit_sliding_pkpd_timecourse.parquet")
+    sni_tc = tc_veh.loc[tc_veh["recording_id"].astype(str).str.startswith("SNI_")]
+    sham_drug_tc = tc_veh.loc[tc_veh["recording_id"].astype(str).str.startswith("Sham_Drug_") & (tc_veh["pkpd_epoch"] == "drug")]
+    assert not sni_tc.empty and (sni_tc["vehicle_match_status"] == "unmatched_no_vehicle_group").all()
+    assert sni_tc["firing_rate_hz_vehicle_adjusted_log2fc"].isna().all()
+    assert sham_drug_tc["firing_rate_hz_vehicle_adjusted_log2fc"].notna().all()
+
+    out_pk_ov = tmp_path / "out_pk_ov"
+    sliding_window_pkpd.run_sliding_window_pkpd(deriv_pk, out_pk_ov, window_s=30.0, step_s=15.0, detrend_method="none")
+    tc_ov = pd.read_parquet(out_pk_ov / "unit_sliding_pkpd_timecourse.parquet")
+    assert float(tc_ov["firing_rate_hz_baseline"].median()) == pytest.approx(6.0, abs=0.2)
+    kin_u = pd.read_parquet(out_pk_ov / "unit_pkpd_kinetics.parquet")
+    # 30 s drug phase with window_s=30.0, step_s=15.0 produces only 1 full 30 s drug bin -> plateau_iqr_log2fc is NaN
+    assert kin_u["plateau_iqr_log2fc"].isna().all()
+    kin_s = pd.read_parquet(out_pk_ov / "subject_pkpd_kinetics.parquet")
+    assert "estimable_tau_unit_fraction" in kin_s.columns
+
+    # C) Playbook 1: baseline-only feature selection retains mean_sttc on silenced cohort + deterministic bootstrap CIs
+    deriv_p1 = tmp_path / "deriv_p1_deep"
+    (deriv_p1 / "metadata").mkdir(parents=True)
+    rec_1, ev_1 = [], []
+    for grp, arm, prefix in (("Sham", "Vehicle", "sh"), ("SNI", "Vehicle", "sv"), ("SNI", "Ketamine", "sk"), ("SNI", "ToxicSilencer", "st")):
+        for idx in range(1, 5):
+            rid = f"{prefix}_{idx}"
+            rec_1.append({"recording_id": rid, "recording_path": f"/arch/{rid}.h5", "experimental_unit_id": rid, "subject_id": rid, "group": grp, "treatment_arm": arm})
+            ev_1.extend(
+                [
+                    {"recording_id": rid, "event_id": "e1", "phase": "baseline", "condition": "ACSF", "role": "baseline", "start_s": 0.0, "stop_s": 60.0},
+                    {"recording_id": rid, "event_id": "e2", "phase": f"drug_{arm}", "condition": arm, "role": "drug", "start_s": 60.0, "stop_s": 120.0},
+                ]
+            )
+            b_hz = 2.0 + 0.1 * idx if grp == "Sham" else 8.0 + 0.1 * idx
+            p_hz = 0.0 if arm == "ToxicSilencer" else (2.2 if arm == "Ketamine" else b_hz)
+            sp = np.concatenate([_deterministic_spikes(0.0, 60.0, b_hz), _deterministic_spikes(60.0, 120.0, p_hz)])
+            _write_curated_recording(deriv_p1, rid, coords_2, {"u1": sp, "u2": sp}, duration_s=120.0)
+    pd.DataFrame(rec_1).to_csv(deriv_p1 / "metadata" / "recordings.csv", index=False)
+    pd.DataFrame(ev_1).to_csv(deriv_p1 / "metadata" / "events.csv", index=False)
+    freeze_canonical_bundle(deriv_p1, sorter="kilosort4")
+
+    out_p1 = tmp_path / "out_p1_deep"
+    sni_ketamine_rescue_screen.run_sni_ketamine_rescue_screen(deriv_p1, out_p1, minimum_n_for_test=4)
+    audit_p1 = json.loads((out_p1 / "disease_rescue_model_audit.json").read_text(encoding="utf-8"))
+    assert "mean_sttc" in audit_p1["feature_columns"]
+    scores_p1 = pd.read_parquet(out_p1 / "subject_rescue_scores.parquet")
+    tox_s = scores_p1.loc[scores_p1["treatment_arm"] == "ToxicSilencer"]
+    assert len(tox_s) == 4
+    assert (tox_s["n_post_features_missing"] >= 1).all()
+    rank_p1 = pd.read_parquet(out_p1 / "compound_rescue_ranking.parquet")
+    assert {"ci95_low_rescue_score_raw", "ci95_high_rescue_score_raw"} <= set(rank_p1.columns)
+    assert (rank_p1["ci95_low_rescue_score_raw"] <= rank_p1["median_rescue_score_raw"] + 1e-9).all()
+    assert (rank_p1["median_rescue_score_raw"] <= rank_p1["ci95_high_rescue_score_raw"] + 1e-9).all()
+
+    # D) Exit validator deep checks: ExposureClock denominator, missing n_spikes, missing replicate count,
+    #    sub-subject recording_id on inferential tables, min_n >= 4 hard floor, paired vs unpaired DiD,
+    #    and partial-pulse evoked / non-LFP exemptions
+    deriv_v = tmp_path / "deriv_val_deep"
+    (deriv_v / "metadata").mkdir(parents=True)
+    # 2 slices from mouse m1 -> inference_unit_type == "subject"!
+    rec_v = [
+        {"recording_id": "r1a", "recording_path": "/arch/r1a.h5", "experimental_unit_id": "s1a", "subject_id": "m1", "group": "WT", "treatment_arm": "Vehicle"},
+        {"recording_id": "r1b", "recording_path": "/arch/r1b.h5", "experimental_unit_id": "s1b", "subject_id": "m1", "group": "WT", "treatment_arm": "Vehicle"},
+        {"recording_id": "r2", "recording_path": "/arch/r2.h5", "experimental_unit_id": "s2", "subject_id": "m2", "group": "WT", "treatment_arm": "Vehicle"},
+        {"recording_id": "r3", "recording_path": "/arch/r3.h5", "experimental_unit_id": "s3", "subject_id": "m3", "group": "WT", "treatment_arm": "Vehicle"},
+        {"recording_id": "r4", "recording_path": "/arch/r4.h5", "experimental_unit_id": "s4", "subject_id": "m4", "group": "WT", "treatment_arm": "Vehicle"},
+    ]
+    ev_v = [
+        {"recording_id": r["recording_id"], "event_id": "e1", "phase": "baseline", "condition": "ACSF", "role": "baseline", "start_s": 0.0, "stop_s": 60.0}
+        for r in rec_v
+    ]
+    for r in rec_v:
+        rid = r["recording_id"]
+        bad_rows = [{"recording_id": rid, "channel_id": None, "start_s": 10.0, "stop_s": 30.0, "reason": "saturation", "source": "scan"}]
+        _write_curated_recording(deriv_v, rid, [("u1", 0.0, 0.0)], {"u1": _deterministic_spikes(0.0, 60.0, 2.0)}, duration_s=60.0, bad_intervals_rows=bad_rows)
+        lay_v = ProjectLayout(deriv_v, rid, "kilosort4")
+        # Only r1a has pulses and LFP band power
+        if rid == "r1a":
+            lay_v.pulses.mkdir(parents=True, exist_ok=True)
+            pd.DataFrame([{"recording_id": rid, "pulse_id": "p1", "train_id": "t1", "stim_type": "electrical", "pulse_time_s": 5.0, "blank_before_ms": 0.2, "blank_after_ms": 1.5}]).to_parquet(
+                lay_v.pulses / "stim_pulses.parquet", index=False
+            )
+            lay_v.lfp.mkdir(parents=True, exist_ok=True)
+            (lay_v.lfp / "lfp_eligibility.json").write_text('{"eligible": true, "hardware_hpf_hz": 1.0}\n', encoding="utf-8")
+            pd.DataFrame([{"recording_id": rid, "event_id": "e1", "channel_id": "0", "output_class": "standard_lfp", "alpha_power": 1.5}]).to_parquet(
+                lay_v.lfp / "lfp_channel_band_power.parquet", index=False
+            )
+    pd.DataFrame(rec_v).to_csv(deriv_v / "metadata" / "recordings.csv", index=False)
+    pd.DataFrame(ev_v).to_csv(deriv_v / "metadata" / "events.csv", index=False)
+    freeze_canonical_bundle(deriv_v, sorter="kilosort4")
+
+    # Positive control: partial-pulse evoked + partial-LFP + valid unpaired DiD (n_paired_subjects=0) ALL PASS
+    val_ok = tmp_path / "val_ok"
+    val_ok.mkdir()
+    pd.DataFrame([{"recording_id": "r1a", "event_id": "e1", "unit_id": "u1", "n_scheduled_pulses": 1, "n_clean_pulses": 1}]).to_parquet(
+        val_ok / "evoked_unit_metrics.parquet", index=False
+    )
+    pd.DataFrame([{"recording_id": "r1a", "event_id": "e1", "output_class": "standard_lfp", "alpha_power": 1.5}]).to_parquet(
+        val_ok / "lfp_summary.parquet", index=False
+    )
+    pd.DataFrame(
+        [{"endpoint": "firing_rate_hz", "n_vehicle_subjects": 4, "n_treatment_subjects": 4, "n_paired_subjects": 0, "test_status": "tested_mannwhitney_did", "p_value": 0.02}]
+    ).to_parquet(val_ok / "did_unpaired.parquet", index=False)
+    write_run_manifest(val_ok / "run_manifest.json", command="playbook:val-ok", inputs=[bundle_lock_path(deriv_v)], config={"minimum_n_for_test": 4})
+    ok_clean, issues_clean = validate_custom_analysis.validate_custom_analysis_dir(val_ok, deriv_v)
+    assert ok_clean is True and issues_clean == [], f"Unexpected issues: {issues_clean}"
+
+    # Negative controls in one directory: all 6 newly hardened failure codes MUST fire!
+    val_bad = tmp_path / "val_bad"
+    val_bad.mkdir()
+    # 1) Unmasked valid_duration_s (60 s instead of 40 s) + missing n_spikes
+    pd.DataFrame(
+        [{"recording_id": r["recording_id"], "event_id": "e1", "unit_id": "u1", "valid_duration_s": 60.0, "firing_rate_hz": 2.0} for r in rec_v]
+    ).to_parquet(val_bad / "unmasked_rates.parquet", index=False)
+    # 2) Inferential table without replicate count column
+    pd.DataFrame([{"endpoint": "firing_rate_hz", "p_value": 0.01}]).to_parquet(
+        val_bad / "no_rep_count.parquet", index=False
+    )
+    # 3) Sub-subject recording_id leaked onto inferential table when inference_unit_type == "subject"
+    pd.DataFrame([{"recording_id": "r1a", "n_subjects": 4, "p_value": 0.01}]).to_parquet(
+        val_bad / "slice_leaked_stats.parquet", index=False
+    )
+    # 4) Underpowered p-value with n_subjects=3 despite config={"minimum_n_for_test": 2}
+    pd.DataFrame([{"endpoint": "firing_rate_hz", "n_subjects": 3, "p_value": 0.04}]).to_parquet(
+        val_bad / "hard_floor_stats.parquet", index=False
+    )
+    # 5) Underpowered paired Wilcoxon DiD with n_paired_subjects=3
+    pd.DataFrame(
+        [{"endpoint": "firing_rate_hz", "n_vehicle_subjects": 4, "n_treatment_subjects": 4, "n_paired_subjects": 3, "test_status": "tested_wilcoxon_paired_did", "p_value": 0.04}]
+    ).to_parquet(val_bad / "did_paired_underpowered.parquet", index=False)
+    write_run_manifest(val_bad / "run_manifest.json", command="playbook:val-bad", inputs=[bundle_lock_path(deriv_v)], config={"minimum_n_for_test": 2})
+    ok_bad, issues_bad = validate_custom_analysis.validate_custom_analysis_dir(val_bad, deriv_v)
+    bad_codes = {i["code"] for i in issues_bad}
+    assert not ok_bad
+    assert {
+        "UNMASKED_VALID_DURATION_DENOMINATOR",
+        "MISSING_SPIKE_COUNTS_FOR_RATE_AUDIT",
+        "MISSING_REPLICATE_COUNT_ON_INFERENTIAL_TABLE",
+        "PSEUDOREPLICATION_VIOLATION",
+        "UNDERPOWERED_PVALUE_REPORTED",
+    } <= bad_codes
+    # Confirm BOTH hard-floor and paired-DiD underpowered tables were individually caught
+    underpowered_files = {Path(i["path"]).name for i in issues_bad if i["code"] == "UNDERPOWERED_PVALUE_REPORTED"}
+    assert {"hard_floor_stats.parquet", "did_paired_underpowered.parquet"} <= underpowered_files
+
+
+# --------------------------------------------------------------------------- #
+# 12. v2.0.5 Release Hardening: Validator & Playbook Regressions
+# --------------------------------------------------------------------------- #
+def test_v205_validator_and_playbook_hardening(tmp_path: Path) -> None:
+    # A) Role-first + word-boundary semantic stage classification: never mislabel drug_washin as washout
+    assert validate_custom_analysis._classify_semantic_stage("", "drug_washin", "KET") == "treatment"
+    assert validate_custom_analysis._classify_semantic_stage("drug", "washin_phase", "DRUG") == "treatment"
+    assert validate_custom_analysis._classify_semantic_stage("washout", "post_wash", "ACSF") == "washout"
+    assert validate_custom_analysis._classify_semantic_stage("", "washout_after_drug", "ACSF") == "washout"
+
+    # B) Hardened exponential spatial decay fit: recovers plateau offset, rejects noise/flat clouds
+    d = np.linspace(30.0, 900.0, 30)
+    y_plateau = 0.45 * np.exp(-d / 220.0) + 0.06
+    lam_fit = spatial_distance_coupling._estimate_exponential_decay_lambda_um(d, y_plateau)
+    assert np.isfinite(lam_fit) and lam_fit == pytest.approx(220.0, rel=0.08)
+
+    rng = np.random.default_rng(77)
+    y_flat_noise = 0.15 + rng.normal(0.0, 0.05, size=len(d))
+    assert np.isnan(spatial_distance_coupling._estimate_exponential_decay_lambda_um(d, y_flat_noise))
+
+    # C) Exit validator v2.0.5 hardening: within-arm replicate inflation, all-NaN replicate counts with
+    #    p_ttest/p_anova, unmasked sliding-window valid_duration_s, baseline scaling leakage, header-only CSV
+    deriv = tmp_path / "deriv_v205"
+    (deriv / "metadata").mkdir(parents=True)
+    rec_rows = []
+    ev_rows = []
+    for arm in ("Vehicle", "Ketamine"):
+        for idx in range(1, 5):
+            rid = f"rec_{arm.lower()}_{idx}"
+            rec_rows.append(
+                {
+                    "recording_id": rid,
+                    "recording_path": f"/arch/{rid}.h5",
+                    "experimental_unit_id": rid,
+                    "subject_id": rid,
+                    "group": "SNI",
+                    "treatment_arm": arm,
+                }
+            )
+            ev_rows.extend(
+                [
+                    {"recording_id": rid, "event_id": "e1", "phase": "baseline_ACSF", "condition": "ACSF", "role": "baseline", "start_s": 0.0, "stop_s": 60.0},
+                    {"recording_id": rid, "event_id": "e2", "phase": f"drug_washin_{arm}", "condition": arm, "role": "drug", "start_s": 60.0, "stop_s": 120.0},
+                ]
+            )
+            bad_rows = [{"recording_id": rid, "channel_id": None, "start_s": 10.0, "stop_s": 30.0, "reason": "saturation", "source": "scan"}]
+            _write_curated_recording(
+                deriv,
+                rid,
+                [("u1", 0.0, 0.0)],
+                {"u1": _deterministic_spikes(0.0, 120.0, 2.0)},
+                duration_s=120.0,
+                bad_intervals_rows=bad_rows,
+            )
+    pd.DataFrame(rec_rows).to_csv(deriv / "metadata" / "recordings.csv", index=False)
+    pd.DataFrame(ev_rows).to_csv(deriv / "metadata" / "events.csv", index=False)
+    freeze_canonical_bundle(deriv, sorter="kilosort4")
+
+    bad_dir = tmp_path / "val_v205_bad"
+    bad_dir.mkdir()
+    (bad_dir / "figures").mkdir()
+    (bad_dir / "figures" / "fig.svg").write_text("<svg xmlns='http://www.w3.org/2000/svg'/>", encoding="utf-8")
+    # Header-only CSV (0 data rows!)
+    (bad_dir / "header_only.csv").write_text("col_a,col_b\n", encoding="utf-8")
+    # 1) Within-arm replicate inflation: n_pairs=8 inside a 4-animal arm of an 8-animal cohort
+    pd.DataFrame(
+        [{"group": "SNI", "treatment_arm": "Ketamine", "n_pairs": 8, "p_ttest": 0.002}]
+    ).to_parquet(bad_dir / "inflated_arm_stats.parquet", index=False)
+    # 2) All-NaN replicate count column with finite p_anova
+    pd.DataFrame(
+        [{"endpoint": "firing_rate_hz", "n_subjects": np.nan, "p_anova": 0.01}]
+    ).to_parquet(bad_dir / "nan_count_anova.parquet", index=False)
+    # 3) Unmasked sliding-window valid_duration_s (reports 30 s over [0, 30] which has 20 s masked!)
+    decl_sw = {r["recording_id"]: ["w1", "w2"] for r in rec_rows}
+    sw_rows = []
+    for r in rec_rows:
+        sw_rows.append(
+            {
+                "recording_id": r["recording_id"],
+                "window_id": "w1",
+                "parent_event_id": "e1",
+                "start_s": 0.0,
+                "stop_s": 30.0,
+                "valid_duration_s": 30.0,
+            }
+        )
+        sw_rows.append(
+            {
+                "recording_id": r["recording_id"],
+                "window_id": "w2",
+                "parent_event_id": "e2",
+                "start_s": 60.0,
+                "stop_s": 90.0,
+                "valid_duration_s": 30.0,
+            }
+        )
+    pd.DataFrame(sw_rows).to_parquet(bad_dir / "unmasked_sliding.parquet", index=False)
+    # 4) Baseline post-drug scaling leakage (baseline _within_entity_scaled > 1.0)
+    ev_leak_rows = []
+    for r in rec_rows:
+        ev_leak_rows.append(
+            {
+                "recording_id": r["recording_id"],
+                "event_id": "e1",
+                "unit_id": "u1",
+                "valid_duration_s": 40.0,
+                "n_spikes": 80,
+                "firing_rate_hz": 2.0,
+                "firing_rate_hz_within_entity_scaled": 1.35,
+            }
+        )
+        ev_leak_rows.append(
+            {
+                "recording_id": r["recording_id"],
+                "event_id": "e2",
+                "unit_id": "u1",
+                "valid_duration_s": 60.0,
+                "n_spikes": 120,
+                "firing_rate_hz": 2.0,
+                "firing_rate_hz_within_entity_scaled": 1.0,
+            }
+        )
+    pd.DataFrame(ev_leak_rows).to_parquet(bad_dir / "baseline_scale_leak.parquet", index=False)
+    write_run_manifest(
+        bad_dir / "run_manifest.json",
+        command="playbook:v205-neg",
+        inputs=[bundle_lock_path(deriv)],
+        config={"minimum_n_for_test": 4},
+        extra={"declared_windows_by_recording": decl_sw},
+    )
+
+    ok_v205, issues_v205 = validate_custom_analysis.validate_custom_analysis_dir(bad_dir, deriv)
+    codes_v205 = {i["code"] for i in issues_v205}
+    assert not ok_v205
+    assert {
+        "PSEUDOREPLICATION_VIOLATION",
+        "MISSING_REPLICATE_COUNT_ON_INFERENTIAL_TABLE",
+        "UNMASKED_VALID_DURATION_DENOMINATOR",
+        "BASELINE_SCALING_POST_LEAKAGE",
+        "MISSING_SOURCE_DATA_CSV",
+    } <= codes_v205
+
+
+def test_v205_final_release_validator_and_zero_sua_slice_resilience(tmp_path: Path) -> None:
+    # 1) Cross-repo release packaging hygiene: LICENSE files exist and AxonFlow manual has zero SKILL_DIR refs
+    assert (SKILL_ROOT / "LICENSE").is_file()
+    assert (FLOW_ROOT / "LICENSE").is_file()
+    for part_md in sorted((FLOW_ROOT / "docs" / "parts").glob("*.md")):
+        assert "SKILL_DIR" not in part_md.read_text(encoding="utf-8"), f"Legacy SKILL_DIR found in {part_md}"
+
+    # 2) Multi-recording cohort containing 1 reviewed 0-SUA slice runs cleanly through ALL 3 playbooks & passes validator
+    rng = np.random.default_rng(20261210)
+    deriv = tmp_path / "deriv_with_zero_sua"
+    (deriv / "metadata").mkdir(parents=True)
+    coords = [("u1", 100.0, 100.0), ("u2", 180.0, 140.0), ("u3", 650.0, 500.0)]
+
+    rec_rows: list[dict] = []
+    ev_rows: list[dict] = []
+    cohort_specs = [
+        *[("Sham", "Vehicle", f"sham_{i}", False) for i in range(1, 5)],
+        *[("SNI", "Vehicle", f"sni_veh_{i}", False) for i in range(1, 5)],
+        ("SNI", "Vehicle", "sni_veh_zero", True),  # Reviewed 0-SUA slice!
+        *[("SNI", "Ketamine", f"sni_ket_{i}", False) for i in range(1, 5)],
+    ]
+    for grp, arm, rid, is_zero in cohort_specs:
+        rec_rows.append(
+            {
+                "recording_id": rid,
+                "recording_path": f"/arch/{rid}.raw.h5",
+                "experimental_unit_id": rid,
+                "subject_id": rid,
+                "group": grp,
+                "treatment_arm": arm,
+            }
+        )
+        ev_rows.extend(
+            [
+                {"recording_id": rid, "event_id": "e1", "phase": "baseline", "condition": "ACSF", "role": "baseline", "start_s": 0.0, "stop_s": 90.0},
+                {"recording_id": rid, "event_id": "e2", "phase": f"drug_{arm}", "condition": arm, "role": "drug", "start_s": 90.0, "stop_s": 180.0},
+                {"recording_id": rid, "event_id": "e3", "phase": "washout", "condition": "ACSF", "role": "washout", "start_s": 180.0, "stop_s": 270.0},
+            ]
+        )
+        if is_zero:
+            layout = ProjectLayout(deriv, rid, "kilosort4")
+            for folder in (layout.qc, layout.artifacts, layout.sua, layout.features, layout.lfp):
+                folder.mkdir(parents=True, exist_ok=True)
+            pd.DataFrame([{"channel_id": "0", "x_um": 0.0, "y_um": 0.0, "is_good": True}]).to_parquet(
+                layout.artifacts / "channel_qc_effective.parquet", index=False
+            )
+            pd.DataFrame(columns=["recording_id", "channel_id", "start_s", "stop_s", "reason", "source"]).to_parquet(
+                layout.artifacts / "bad_intervals.parquet", index=False
+            )
+            (layout.artifacts / "artifact_scan_summary.json").write_text(
+                json.dumps({"n_bad_intervals": 0, "full_recording_scanned": True}) + "\n",
+                encoding="utf-8",
+            )
+            auto_empty = pd.DataFrame(
+                columns=["recording_id", "unit_id", "extremum_channel_id", "x_um", "y_um", "quality_tier", "total_duration_s", "num_spikes"]
+            )
+            auto_path = layout.sua / AUTOMATIC_METRICS_NAME
+            auto_empty.to_parquet(auto_path, index=False)
+            cur_empty = auto_empty.copy()
+            cur_empty[SOURCE_METRICS_HASH_COLUMN] = pd.Series(dtype="object")
+            cur_empty.to_parquet(layout.sua / CURATED_METRICS_NAME, index=False)
+            pd.DataFrame(columns=["recording_id", "unit_id", "time_s"]).to_parquet(
+                layout.features / "sorted_unit_spikes.parquet", index=False
+            )
+        else:
+            b_hz = 2.5 if grp == "Sham" else 7.0
+            d_hz = 2.4 if (grp == "Sham" or arm == "Ketamine") else 6.8
+            w_hz = 2.5 if grp == "Sham" else 6.0
+            trains = {
+                uid: np.concatenate(
+                    [
+                        _poisson_spikes(rng, 0.0, 90.0, b_hz),
+                        _poisson_spikes(rng, 90.0, 180.0, d_hz),
+                        _poisson_spikes(rng, 180.0, 270.0, w_hz),
+                    ]
+                )
+                for uid, _, _ in coords
+            }
+            _write_curated_recording(deriv, rid, coords, trains, duration_s=270.0)
+
+    pd.DataFrame(rec_rows).to_csv(deriv / "metadata" / "recordings.csv", index=False)
+    pd.DataFrame(ev_rows).to_csv(deriv / "metadata" / "events.csv", index=False)
+    freeze_canonical_bundle(deriv, sorter="kilosort4")
+
+    # Playbook 1 (SNI-Ketamine Rescue) with 0-SUA slice
+    out_p1 = tmp_path / "p1_zero_sua"
+    sni_ketamine_rescue_screen.run_sni_ketamine_rescue_screen(deriv, out_p1, minimum_n_for_test=4)
+    ok_p1, issues_p1 = validate_custom_analysis.validate_custom_analysis_dir(out_p1, deriv)
+    assert ok_p1 is True, f"Playbook 1 failed on 0-SUA cohort: {issues_p1}"
+
+    # Playbook 2 (Sliding-Window PK/PD) with 0-SUA slice
+    out_p2 = tmp_path / "p2_zero_sua"
+    sliding_window_pkpd.run_sliding_window_pkpd(deriv, out_p2, window_s=30.0, step_s=30.0, detrend_method="auto", minimum_n_for_test=4)
+    ok_p2, issues_p2 = validate_custom_analysis.validate_custom_analysis_dir(out_p2, deriv)
+    assert ok_p2 is True, f"Playbook 2 failed on 0-SUA cohort: {issues_p2}"
+
+    # Playbook 3 (Spatial Distance Coupling) with 0-SUA slice
+    out_p3 = tmp_path / "p3_zero_sua"
+    spatial_distance_coupling.run_spatial_distance_coupling(deriv, out_p3, minimum_n_for_test=4)
+    ok_p3, issues_p3 = validate_custom_analysis.validate_custom_analysis_dir(out_p3, deriv)
+    assert ok_p3 is True, f"Playbook 3 failed on 0-SUA cohort: {issues_p3}"
+
+    # 3) Exit validator negative controls: uncurated units, unapproved quality_tiers, non-rate ragged grid,
+    #    partial-NaN two-arm counts, two-sided valid_duration_s under-duration, and nested 0-byte figure
+    bad_dir = tmp_path / "val_final_neg"
+    bad_dir.mkdir()
+    (bad_dir / "figures" / "subpanel").mkdir(parents=True)
+    (bad_dir / "figures" / "subpanel" / "empty_nested.svg").write_bytes(b"")
+    (bad_dir / "source_data.csv").write_text("k,v\n1,2\n", encoding="utf-8")
+
+    # (a) Partial-NaN two-arm replicate count (n_vehicle_subjects=6, n_treatment_subjects=NaN)
+    pd.DataFrame(
+        [{"endpoint": "firing_rate_hz", "n_vehicle_subjects": 6, "n_treatment_subjects": np.nan, "p_value": 0.02}]
+    ).to_parquet(bad_dir / "partial_nan_did.parquet", index=False)
+
+    # (b) Non-rate (unit_id x event_id) table with ragged grid (dropped u3 on e2) + uncurated unit u_noise + under-duration valid_duration_s
+    nonempty_rids = [r["recording_id"] for r in rec_rows if r["recording_id"] != "sni_veh_zero"]
+    bad_unit_rows = []
+    for rid in nonempty_rids:
+        for ev_id in ("e1", "e2", "e3"):
+            for uid in ("u1", "u2", "u3"):
+                if rid == nonempty_rids[0] and ev_id == "e2" and uid == "u3":
+                    continue  # Ragged grid without any rate column!
+                bad_unit_rows.append(
+                    {
+                        "recording_id": rid,
+                        "event_id": ev_id,
+                        "unit_id": uid,
+                        "valid_duration_s": 20.0 if (rid == nonempty_rids[0] and ev_id == "e1") else 90.0,
+                        "burst_index": 0.5,
+                    }
+                )
+        # Inject an uncurated noise unit
+        bad_unit_rows.append(
+            {
+                "recording_id": rid,
+                "event_id": "e1",
+                "unit_id": "u_noise_excluded",
+                "valid_duration_s": 90.0,
+                "burst_index": 0.9,
+            }
+        )
+    pd.DataFrame(bad_unit_rows).to_parquet(bad_dir / "custom_nonrate_unit_table.parquet", index=False)
+
+    write_run_manifest(
+        bad_dir / "run_manifest.json",
+        command="playbook:final-neg",
+        inputs=[bundle_lock_path(deriv)],
+        config={"minimum_n_for_test": 4, "quality_tiers": ["NONE"]},
+    )
+    ok_neg, issues_neg = validate_custom_analysis.validate_custom_analysis_dir(bad_dir, deriv)
+    codes_neg = {i["code"] for i in issues_neg}
+    assert not ok_neg
+    assert {
+        "UNAPPROVED_QUALITY_TIERS",
+        "MISSING_REPLICATE_COUNT_ON_INFERENTIAL_TABLE",
+        "INCOMPLETE_ENTITY_WINDOW_GRID",
+        "UNCURATED_OR_EXCLUDED_UNITS_PRESENT",
+        "UNMASKED_VALID_DURATION_DENOMINATOR",
+        "EMPTY_FIGURE_FILE",
+    } <= codes_neg
+
+
+def test_v205_real_postprocess_schema_and_validator_closure(tmp_path: Path) -> None:
+    """Verify real postprocess split-table coordinates, 0-SUA sibling network honesty, PKPD scale parity, and validator updates."""
+    from maxone_mea.core.bundle import bundle_lock_path, freeze_canonical_bundle
+    from maxone_mea.provenance import write_run_manifest
+
+    deriv = tmp_path / "deriv_real_schema"
+    (deriv / "metadata").mkdir(parents=True)
+    rng = np.random.default_rng(404)
+    rec_rows, ev_rows = [], []
+
+    # 4 Sham + 4 SNI Vehicle + 4 SNI Ketamine; sni_veh_0 has 2 slices (Slice A active bursting, Slice B 0-SUA)
+    specs = []
+    for i in range(4):
+        specs.append((f"sham_v_{i}", f"sham_v_{i}", f"sham_v_{i}", "Sham", "Vehicle", False))
+        specs.append((f"sni_v_{i}", f"sni_v_{i}", f"sni_v_{i}_a", "SNI", "Vehicle", False))
+        specs.append((f"sni_k_{i}", f"sni_k_{i}", f"sni_k_{i}", "SNI", "Ketamine", False))
+    specs.append(("sni_v_0_zero", "sni_v_0", "sni_v_0_b", "SNI", "Vehicle", True))
+
+    coords = [("u1", 0.0, 0.0), ("u2", 35.0, 0.0), ("u3", 120.0, 0.0), ("u4", 350.0, 0.0)]
+    for rid, sid, euid, grp, arm, is_zero in specs:
+        rec_rows.append(
+            {
+                "recording_id": rid,
+                "recording_path": str(tmp_path / f"{rid}.raw.h5"),
+                "subject_id": sid,
+                "experimental_unit_id": euid,
+                "group": grp,
+                "treatment_arm": arm,
+                "duration_s": 270.0,
+            }
+        )
+        for ev_id, ph, role, s0, s1 in (
+            ("e1", "baseline", "baseline", 0.0, 90.0),
+            ("e2", "drug_post", "drug", 90.0, 180.0),
+            ("e3", "washout", "washout", 180.0, 270.0),
+        ):
+            ev_rows.append(
+                {
+                    "recording_id": rid,
+                    "event_id": ev_id,
+                    "phase": ph,
+                    "condition": ph,
+                    "role": role,
+                    "start_s": s0,
+                    "stop_s": s1,
+                }
+            )
+        rec_root = deriv / "recordings" / rid
+        (rec_root / "qc").mkdir(parents=True)
+        (rec_root / "artifacts").mkdir(parents=True)
+        (rec_root / "spikes" / "kilosort4" / "sua").mkdir(parents=True)
+        (rec_root / "spikes" / "kilosort4" / "features").mkdir(parents=True)
+        pd.DataFrame(
+            [{"channel_id": str(c), "is_good": True, "x_um": float(c * 20.0), "y_um": 0.0} for c in range(4)]
+        ).to_parquet(rec_root / "qc" / "channel_qc.parquet", index=False)
+        # Include channel-local bad intervals on channel 0 & 1 (15 s each) + shared bad interval (5 s)
+        pd.DataFrame(
+            [
+                {"bad_interval_id": "b1", "recording_id": rid, "channel_id": None, "start_s": 10.0, "stop_s": 15.0, "duration_s": 5.0, "reason": "saturation", "source": "scan"},
+                {"bad_interval_id": "b2", "recording_id": rid, "channel_id": "0", "start_s": 20.0, "stop_s": 35.0, "duration_s": 15.0, "reason": "saturation", "source": "scan"},
+                {"bad_interval_id": "b3", "recording_id": rid, "channel_id": "1", "start_s": 40.0, "stop_s": 55.0, "duration_s": 15.0, "reason": "saturation", "source": "scan"},
+            ]
+        ).to_parquet(rec_root / "artifacts" / "bad_intervals.parquet", index=False)
+        (rec_root / "artifacts" / "artifact_scan_summary.json").write_text(
+            json.dumps({"full_recording_scanned": True, "scan_duration_s": 270.0, "recording_duration_s": 270.0, "n_bad_intervals": 3}),
+            encoding="utf-8",
+        )
+        if is_zero:
+            auto_df = pd.DataFrame(columns=["unit_id", "quality_tier", "quality_tier_enhanced", "num_spikes"])
+            auto_path = rec_root / "spikes" / "kilosort4" / "sua" / AUTOMATIC_METRICS_NAME
+            auto_df.to_parquet(auto_path, index=False)
+            cur_df = auto_df.copy()
+            cur_df[SOURCE_METRICS_HASH_COLUMN] = pd.Series(dtype="object")
+            cur_df.to_parquet(rec_root / "spikes" / "kilosort4" / "sua" / CURATED_METRICS_NAME, index=False)
+            pd.DataFrame(columns=["unit_id", "unit_x_um", "unit_y_um"]).to_parquet(
+                rec_root / "spikes" / "kilosort4" / "sua" / "unit_waveform_features.parquet", index=False
+            )
+            pd.DataFrame(columns=["unit_id", "time_s"]).to_parquet(
+                rec_root / "spikes" / "kilosort4" / "features" / "sorted_unit_spikes.parquet", index=False
+            )
+        else:
+            sp_rows = []
+            qm_rows = []
+            wf_rows = []
+            # Create synchronized bursts every 10 s on SNI Vehicle so network_bursts_per_min > 0
+            burst_times = np.arange(5.0, 265.0, 10.0)
+            for uid, x_um, y_um in coords:
+                b_hz = 2.0 if grp == "Sham" else 6.0
+                d_hz = 2.0 if (grp == "Sham" or arm == "Ketamine") else 6.0
+                w_hz = 2.0 if grp == "Sham" else 5.0
+                base_sp = np.concatenate(
+                    [
+                        _poisson_spikes(rng, 0.0, 90.0, b_hz),
+                        _poisson_spikes(rng, 90.0, 180.0, d_hz),
+                        _poisson_spikes(rng, 180.0, 270.0, w_hz),
+                    ]
+                )
+                if rid == "sni_v_0":
+                    b_extra = np.concatenate([bt + np.array([0.0, 0.01, 0.02, 0.03]) for bt in burst_times])
+                    base_sp = np.sort(np.concatenate([base_sp, b_extra]))
+                for ts in base_sp:
+                    sp_rows.append({"unit_id": uid, "time_s": float(ts)})
+                # REAL postprocess schema: NO x_um/y_um in unit_quality_metrics/curated_unit_quality_metrics.parquet!
+                qm_rows.append({"unit_id": uid, "quality_tier": "SUA_strict", "quality_tier_enhanced": "SUA_strict", "num_spikes": len(base_sp)})
+                wf_rows.append({"unit_id": uid, "unit_x_um": x_um, "unit_y_um": y_um})
+            auto_df = pd.DataFrame(qm_rows)
+            auto_path = rec_root / "spikes" / "kilosort4" / "sua" / AUTOMATIC_METRICS_NAME
+            auto_df.to_parquet(auto_path, index=False)
+            cur_df = auto_df.copy()
+            cur_df[SOURCE_METRICS_HASH_COLUMN] = metrics_file_sha256(auto_path)
+            cur_df.to_parquet(rec_root / "spikes" / "kilosort4" / "sua" / CURATED_METRICS_NAME, index=False)
+            pd.DataFrame(wf_rows).to_parquet(rec_root / "spikes" / "kilosort4" / "sua" / "unit_waveform_features.parquet", index=False)
+            pd.DataFrame(sp_rows).to_parquet(rec_root / "spikes" / "kilosort4" / "features" / "sorted_unit_spikes.parquet", index=False)
+
+    pd.DataFrame(rec_rows).to_csv(deriv / "metadata" / "recordings.csv", index=False)
+    pd.DataFrame(ev_rows).to_csv(deriv / "metadata" / "events.csv", index=False)
+    freeze_canonical_bundle(deriv, sorter="kilosort4")
+
+    # 1) Playbook 3 (spatial_distance_coupling) succeeds on REAL postprocess schema (coordinates solely in unit_waveform_features.parquet)
+    out_sp = tmp_path / "p3_real_schema"
+    spatial_distance_coupling.run_spatial_distance_coupling(deriv, out_sp, minimum_n_for_test=4)
+    ok_sp, issues_sp = validate_custom_analysis.validate_custom_analysis_dir(out_sp, deriv)
+    assert ok_sp, f"Spatial coupling failed on real postprocess schema: {issues_sp}"
+
+    # 2) Playbook 1: 0-SUA sibling slice (`sni_v_0_zero`) must NOT dilute `sni_v_0`'s network_bursts_per_min by 50%
+    out_p1 = tmp_path / "p1_zero_sibling"
+    sni_ketamine_rescue_screen.run_sni_ketamine_rescue_screen(deriv, out_p1, minimum_n_for_test=4)
+    net_rec = pd.read_parquet(out_p1 / "recording_network_metrics.parquet")
+    subj_feat = pd.read_parquet(out_p1 / "subject_stage_features.parquet")
+    a_base_burst = float(net_rec.loc[(net_rec["recording_id"] == "sni_v_0") & (net_rec["event_id"] == "e1"), "network_bursts_per_min"].iloc[0])
+    z_base_burst = float(net_rec.loc[(net_rec["recording_id"] == "sni_v_0_zero") & (net_rec["event_id"] == "e1"), "network_bursts_per_min"].iloc[0])
+    s_base_burst = float(subj_feat.loc[(subj_feat["inference_unit_id"] == "sni_v_0") & (subj_feat["analysis_label"] == "baseline"), "network_bursts_per_min"].iloc[0])
+    assert np.isnan(z_base_burst)
+    assert s_base_burst == pytest.approx(a_base_burst, rel=1e-6)
+
+    # 3) sliding_window_pkpd: washout_recovery_fraction linear-scale parity (0.500) under raw vs flat Vehicle detrending
+    #    and temporal late-half slicing before dropna
+    base_df = pd.DataFrame(
+        [
+            {"pkpd_epoch": "baseline", "start_s": 0.0, "stop_s": 30.0, "center_s": 15.0, "time_from_drug_onset_s": -75.0, "firing_rate_hz": 10.0, "firing_rate_hz_log2fc_vs_baseline": 0.0, "firing_rate_hz_vehicle_adjusted_log2fc": 0.0, "estimable": True},
+            {"pkpd_epoch": "drug", "start_s": 90.0, "stop_s": 120.0, "center_s": 105.0, "time_from_drug_onset_s": 15.0, "firing_rate_hz": 2.0, "firing_rate_hz_log2fc_vs_baseline": np.log2(2.05 / 10.05), "firing_rate_hz_vehicle_adjusted_log2fc": np.log2(2.0 / 10.0), "estimable": True},
+            {"pkpd_epoch": "drug", "start_s": 120.0, "stop_s": 150.0, "center_s": 135.0, "time_from_drug_onset_s": 45.0, "firing_rate_hz": 2.0, "firing_rate_hz_log2fc_vs_baseline": np.log2(2.05 / 10.05), "firing_rate_hz_vehicle_adjusted_log2fc": np.log2(2.0 / 10.0), "estimable": True},
+            {"pkpd_epoch": "washout", "start_s": 180.0, "stop_s": 210.0, "center_s": 195.0, "time_from_drug_onset_s": 105.0, "firing_rate_hz": 2.0, "firing_rate_hz_log2fc_vs_baseline": np.log2(2.05 / 10.05), "firing_rate_hz_vehicle_adjusted_log2fc": np.log2(2.0 / 10.0), "estimable": True},
+            {"pkpd_epoch": "washout", "start_s": 210.0, "stop_s": 240.0, "center_s": 225.0, "time_from_drug_onset_s": 135.0, "firing_rate_hz": 6.0, "firing_rate_hz_log2fc_vs_baseline": np.log2(6.05 / 10.05), "firing_rate_hz_vehicle_adjusted_log2fc": np.log2(6.0 / 10.0), "estimable": True},
+        ]
+    )
+    kin_raw = sliding_window_pkpd._summarize_entity_kinetics(
+        base_df.drop(columns=["firing_rate_hz_vehicle_adjusted_log2fc"]),
+        effect_col="firing_rate_hz_log2fc_vs_baseline",
+    )
+    kin_veh = sliding_window_pkpd._summarize_entity_kinetics(
+        base_df,
+        effect_col="firing_rate_hz_vehicle_adjusted_log2fc",
+    )
+    assert kin_raw["washout_recovery_fraction"] == pytest.approx(0.5, abs=1e-3)
+    assert kin_veh["washout_recovery_fraction"] == pytest.approx(0.5, abs=1e-3)
+    # If the late half of washout is masked (NaN), must return NaN rather than pulling early washout into late half
+    masked_late = base_df.copy()
+    masked_late.loc[4, ["firing_rate_hz", "firing_rate_hz_vehicle_adjusted_log2fc"]] = np.nan
+    assert np.isnan(
+        sliding_window_pkpd._summarize_entity_kinetics(
+            masked_late,
+            effect_col="firing_rate_hz_vehicle_adjusted_log2fc",
+        )["washout_recovery_fraction"]
+    )
+
+    # 4) Exit validator positive & negative controls for partially-paired status, per-channel valid_duration_s bounds,
+    #    phenotype-stratified subject tables, and two-group slice-inflated pseudoreplication
+    val_pos = tmp_path / "val_pos_closure"
+    val_pos.mkdir()
+    (val_pos / "source_data.csv").write_text("k,v\n1,2\n", encoding="utf-8")
+    # (a) Partially-paired permutation DiD with n_paired_subjects=2 < min_n=4, n_veh=4, n_trt=4 -> MUST PASS
+    pd.DataFrame(
+        [
+            {
+                "endpoint": "firing_rate_hz",
+                "vehicle_arm": "Vehicle",
+                "treatment_arm": "Ketamine",
+                "group": "SNI",
+                "n_vehicle_subjects": 4,
+                "n_treatment_subjects": 4,
+                "n_paired_subjects": 2,
+                "p_value": 0.01,
+                "test_status": "tested_stratified_permutation_partially_paired_did",
+            }
+        ]
+    ).to_parquet(val_pos / "did_pp.parquet", index=False)
+    # (b) Per-channel table across complete (recording_id x event_id x channel_id) grid where channel 0/1 have
+    #     valid_duration_s = 70 s (strictly inside [D_union=55, D_shared=85]) and channel 2/3 have 85 s -> MUST PASS
+    ch_mua_rows = []
+    for rid, _, _, _, _, _ in specs:
+        for ev_id in ("e1", "e2", "e3"):
+            for ch_s in ("0", "1", "2", "3"):
+                if ev_id == "e1":
+                    vd_ch = 70.0 if ch_s in {"0", "1"} else 85.0
+                else:
+                    vd_ch = 90.0
+                ch_mua_rows.append(
+                    {
+                        "recording_id": rid,
+                        "event_id": ev_id,
+                        "channel_id": ch_s,
+                        "valid_duration_s": vd_ch,
+                        "n_spikes": int(vd_ch),
+                        "firing_rate_hz": 1.0,
+                    }
+                )
+    pd.DataFrame(ch_mua_rows).to_parquet(val_pos / "per_channel_mua.parquet", index=False)
+    # (c) Phenotype-stratified subject summary (`waveform_cluster`) -> MUST PASS (not flagged as DUPLICATE_INFERENCE_ROWS)
+    strat_rows = []
+    for rid, sid, _, grp, arm, is_zero in specs:
+        if is_zero:
+            continue
+        for wcls in ("W1", "W2"):
+            for stage in ("baseline", "drug_post", "washout"):
+                strat_rows.append(
+                    {"inference_unit_id": sid, "group": grp, "treatment_arm": arm, "waveform_cluster": wcls, "analysis_label": stage, "firing_rate_hz": 3.0}
+                )
+    pd.DataFrame(strat_rows).to_parquet(val_pos / "subject_by_waveform.parquet", index=False)
+    write_run_manifest(val_pos / "run_manifest.json", command="custom:closure-pos", inputs=[bundle_lock_path(deriv)], config={"minimum_n_for_test": 4})
+    ok_vp, issues_vp = validate_custom_analysis.validate_custom_analysis_dir(val_pos, deriv)
+    assert ok_vp, f"Validator falsely rejected valid closure tables: {issues_vp}"
+
+    # Negative: two-group slice-inflated table (Sham has 4 subjects, SNI has 8 subjects; reporting n_group_a=7 > 4 MUST FAIL)
+    val_neg = tmp_path / "val_neg_twogroup"
+    val_neg.mkdir()
+    (val_neg / "source_data.csv").write_text("k,v\n1,2\n", encoding="utf-8")
+    pd.DataFrame(
+        [{"endpoint": "firing_rate_hz", "group_a": "Sham", "group_b": "SNI", "n_group_a": 7, "n_group_b": 7, "p_value": 0.005}]
+    ).to_parquet(val_neg / "two_group_inflated.parquet", index=False)
+    # Also test deflated per-channel valid_duration_s (5.0 s < D_union=55 s) -> MUST FAIL
+    pd.DataFrame(
+        [{"recording_id": "sni_v_0", "event_id": "e1", "channel_id": "0", "valid_duration_s": 5.0, "n_spikes": 5, "firing_rate_hz": 1.0}]
+    ).to_parquet(val_neg / "per_channel_deflated.parquet", index=False)
+    write_run_manifest(val_neg / "run_manifest.json", command="custom:closure-neg", inputs=[bundle_lock_path(deriv)], config={"minimum_n_for_test": 4})
+    ok_vn, issues_vn = validate_custom_analysis.validate_custom_analysis_dir(val_neg, deriv)
+    codes_vn = {i["code"] for i in issues_vn}
+    assert not ok_vn
+    assert {"PSEUDOREPLICATION_VIOLATION", "UNMASKED_VALID_DURATION_DENOMINATOR"} <= codes_vn

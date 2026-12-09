@@ -99,7 +99,7 @@ a low hardware HPF.
 
 ## 5. Running the implemented LFP branch
 
-The LFP implementation lives in `maxone_mea.lfp` inside `axonflow==2.0.4`, exposed as the `mea lfp` CLI command and executed automatically during `mea precheck`. It is config-driven through the `lfp:` section of bundled `default.yaml` / `maxwell_pharmacology.yaml`.
+The LFP implementation lives in `maxone_mea.lfp` inside `axonflow==2.0.5`, exposed as the `mea lfp` CLI command and executed automatically during `mea precheck`. It is config-driven through the `lfp:` section of bundled `default.yaml` / `maxwell_pharmacology.yaml`.
 
 The command re-reads the recording's hardware HPF and applies the same gate:
 
@@ -116,6 +116,17 @@ mea lfp \
 
 Behavior:
 
+- **Closed-loop channel QC & filter-before-reference order**: When
+  `artifacts/channel_qc_effective.parquet` exists beside `bad_intervals.parquet`,
+  `mea lfp`, `mea lfp-pac`, and `mea spike-field` automatically upgrade from
+  initial sampled `channel_qc.parquet` to the post-artifact-scan effective QC
+  table (and auto-discover sibling `vendor_mua/vendor_mua_condition_rates.parquet` and
+  `artifacts/stim_pulses.parquet`). Inside `build_lfp_recording()`, stimulus
+  pulse blanking, pre-filter median-centered cosine-tapered bad-interval blanking,
+  and zero-phase LFP bandpass filtering (`0.5–300 Hz`) run
+  **before** cross-channel referencing (`global` / `off_tissue` /
+  `local_annulus`), so per-electrode CMOS DC offsets and rail steps never corrupt the
+  cross-channel reference or ring into neighboring clean windows.
 - On a `not_valid_for_standard_lfp` / `not_available` / `unknown` recording
   (e.g. any 300 Hz hardware-HPF file) with `enforce_eligibility: true`, it
   writes only `lfp_eligibility.json` (plus its run manifest) and stops without

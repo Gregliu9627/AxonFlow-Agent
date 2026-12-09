@@ -218,8 +218,10 @@ feature blocks on that stratum's units, with leaves named `W1-A1`, `W1-A2`
 ordered by baseline activity. Three rules keep nesting safe:
 
 - **Depth is earned.** A stratum below `min_stratum_units` or
-  `min_stratum_subjects` is not subdivided; it stays whole and becomes the
-  terminal taxon with an explicit reason.
+  `min_stratum_subjects` (evaluated on post-QC fit-eligible units and subjects,
+  with `n_subjects_fit_eligible` reported alongside total stratum counts) is
+  not subdivided; it stays whole and becomes the terminal taxon with an
+  explicit reason.
 - **An unsplit stratum keeps every member**, including units ineligible for the
   activity fit. Membership of a terminal taxon never depends on feature
   eligibility — `excluded_from_level2_fit` and
@@ -270,13 +272,13 @@ axis.
 
 The registry is extensible rather than hard-coded to exactly three views:
 
-- W: waveform morphology;
-- T: the two-level taxonomy (waveform stratum → within-stratum activity leaf),
+- W (`--primary-view waveform`): waveform morphology;
+- T (`--primary-view hierarchical_taxonomy`): the two-level taxonomy (waveform stratum → within-stratum activity leaf),
   the primary phenotype view;
-- A: baseline-only spontaneous activity/dynamics, flat across all units — the
+- A (`--primary-view baseline_activity`): baseline-only spontaneous activity/dynamics, flat across all units — the
   declared fallback, kept readable for comparison;
-- P: pharmacodynamic trajectory or the retained rule-based activity pattern;
-- E: optional evoked-response class from declared stimulus windows.
+- P (`--primary-view pharmacodynamic`): pharmacodynamic trajectory or the retained rule-based activity pattern;
+- E (`--primary-view evoked`): optional evoked-response class from declared stimulus windows.
 
 Run the downstream stage after fixed assignments exist:
 
@@ -423,9 +425,12 @@ For shared labels across recordings, run:
 mea cluster-waveforms-group \
   --waveform-table DERIV/recordings/REC1/spikes/kilosort4/sua/putative_waveform_classes.parquet \
   --waveform-table DERIV/recordings/REC2/spikes/kilosort4/sua/putative_waveform_classes.parquet \
+  --manual-decisions DERIV/group/kilosort4/waveform_review/manual_waveform_decisions.csv \
   --output-dir DERIV/group/kilosort4/waveform_clustering \
   --config maxwell_pharmacology.yaml
 ```
+
+Pass `--manual-decisions` (the hash-verified `manual_waveform_decisions.csv` written by `apply-waveform-curation`) whenever running `cluster-waveforms-group` directly; omit it only with explicit exploratory bypass (`--ignore-manual-curation`). For two-level waveform-then-activity phenotyping, invoke `mea cluster-hierarchical-taxonomy` (configured via the `hierarchical_taxonomy:` section of `default.yaml`) or the `cluster-hierarchical-taxonomy` driver stage above.
 
 The group output also includes global-vs-local and leave-one-recording-out ARI
 stability tables. Its scientific selection already uses recording/subject

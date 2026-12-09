@@ -30,4 +30,4 @@ $$\mathrm{Rescue\ Score} = w_1 R_{\mathrm{disease}} + w_2 R_{\mathrm{distance}} 
 
 ## 3. Mandatory Claim Boundaries
 - Normalize assay-level scores to `SNI + Vehicle median = 0` and `SNI + Ketamine median = 1`.
-- Always stamp outputs with `exploratory_assay_score; external_cohort_and_viability_required` — an ex-vivo network rescue score is a prioritization readout, not standalone clinical efficacy or orthogonal cell-viability proof.
+- Always stamp outputs with `exploratory_assay_ranking;requires_external_validation_and_viability` — an ex-vivo network rescue score is a prioritization readout, not standalone clinical efficacy or orthogonal cell-viability proof.
