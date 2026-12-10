@@ -165,10 +165,10 @@ def _summarize_entity_kinetics(
     else:
         peak_signed = float("nan")
 
-    # T50 onset latency: first window reaching >= 50% of steady-state shift in the direction of steady-state
+    # T50 onset latency: requires >=2 estimable drug windows so a single noisy bin cannot fabricate onset kinetics
     t50 = float("nan")
     target_shift = ss_eff if np.isfinite(ss_eff) and abs(ss_eff) >= 0.10 else peak_signed
-    if np.isfinite(target_shift) and abs(target_shift) >= 0.10:
+    if len(finite_idx) >= 2 and np.isfinite(target_shift) and abs(target_shift) >= 0.10:
         half_target = 0.5 * target_shift
         if target_shift > 0:
             crossed = np.flatnonzero(np.isfinite(eff) & (eff >= half_target))
@@ -385,6 +385,7 @@ def run_sliding_window_pkpd(
     sliding_parts: list[pd.DataFrame] = []
     sliding_base_rows: list[pd.DataFrame] = []
     proto_base_parts: list[pd.DataFrame] = []
+    proto_wash_parts: list[pd.DataFrame] = []
     overlapping_windows = eff_step_s < float(window_s) - 1e-9
     declared_windows_by_recording: dict[str, list[str]] = {}
 
@@ -555,11 +556,13 @@ def run_sliding_window_pkpd(
             raise ValueError(f"Duplicate stage-aligned bin_rank(s) generated for recording {rec_id!r}: {dups}")
         declared_windows_by_recording[str(rec_id)] = all_wins["event_id"].astype(str).tolist()
 
+        unit_ch_map = bundle.unit_channel_map(rec_id) or None
         measured = clock.measure_spike_trains(
             trains,
             all_wins,
             entity_column="unit_id",
             window_id_column="event_id",
+            entity_channels=unit_ch_map,
         )
         if overlapping_windows:
             rec_base_ev = event_anchor.baseline_events.loc[
@@ -572,6 +575,35 @@ def run_sliding_window_pkpd(
                         rec_base_ev,
                         entity_column="unit_id",
                         window_id_column="event_id",
+                        entity_channels=unit_ch_map,
+                    )
+                )
+            wash_anchor_rows: list[dict[str, Any]] = []
+            for ev_w in rec_ev.itertuples(index=False):
+                if _is_washout_window(pd.Series({"role": str(ev_w.role), "phase": str(ev_w.phase)})):
+                    w_start = float(ev_w.start_s)
+                    w_stop = float(ev_w.stop_s)
+                    w_mid = 0.5 * (w_start + w_stop)
+                    if w_stop > w_mid:
+                        wash_anchor_rows.append(
+                            {
+                                "recording_id": str(rec_id),
+                                "event_id": f"__proto_wash_late_{ev_w.event_id}",
+                                "start_s": w_mid,
+                                "stop_s": w_stop,
+                                "phase": str(ev_w.phase),
+                                "condition": str(ev_w.condition),
+                                "role": str(ev_w.role),
+                            }
+                        )
+            if wash_anchor_rows:
+                proto_wash_parts.append(
+                    clock.measure_spike_trains(
+                        trains,
+                        pd.DataFrame(wash_anchor_rows),
+                        entity_column="unit_id",
+                        window_id_column="event_id",
+                        entity_channels=unit_ch_map,
                     )
                 )
         win_meta = all_wins[
@@ -666,15 +698,56 @@ def run_sliding_window_pkpd(
     if applied_detrend in {"baseline_washout_linear", "baseline_washout_loglinear"}:
         if not has_washout:
             raise ValueError(f"detrend_method={applied_detrend!r} requires washout/recovery windows")
-        wash_ids = sliding_norm.loc[sliding_norm["pkpd_epoch"] == "washout", "event_id"].unique().tolist()
-        sliding_norm = detrend_rundown(
-            sliding_norm,
-            sliding_anchor,
-            value_column="firing_rate_hz",
-            entity_columns=("recording_id", "unit_id"),
-            method=applied_detrend,
-            washout_event_ids=wash_ids,
-        )
+        if overlapping_windows and proto_base_parts and proto_wash_parts:
+            # Anchor rundown strictly on non-overlapping protocol baseline and late-washout spans
+            # so overlapping sliding windows (step_s < window_s) do not multi-count interior spikes.
+            proto_b_df = pd.concat(proto_base_parts, ignore_index=True)
+            proto_w_df = pd.concat(proto_wash_parts, ignore_index=True)
+            for p_df in (proto_b_df, proto_w_df):
+                p_df["center_s"] = 0.5 * (
+                    pd.to_numeric(p_df["start_s"], errors="coerce")
+                    + pd.to_numeric(p_df["stop_s"], errors="coerce")
+                )
+            saved_parent_col = (
+                sliding_norm["parent_event_id"].to_numpy(copy=True)
+                if "parent_event_id" in sliding_norm.columns
+                else None
+            )
+            det_in = pd.concat(
+                [
+                    proto_b_df.assign(_is_proto_anchor=True),
+                    proto_w_df.assign(_is_proto_anchor=True),
+                    sliding_norm.drop(columns=["parent_event_id"], errors="ignore").assign(
+                        _is_proto_anchor=False
+                    ),
+                ],
+                ignore_index=True,
+            )
+            det_out = detrend_rundown(
+                det_in,
+                event_anchor,
+                value_column="firing_rate_hz",
+                entity_columns=("recording_id", "unit_id"),
+                method=applied_detrend,
+                washout_event_ids=proto_w_df["event_id"].astype(str).unique().tolist(),
+            )
+            sliding_norm = (
+                det_out.loc[~det_out["_is_proto_anchor"]]
+                .drop(columns=["_is_proto_anchor"])
+                .reset_index(drop=True)
+            )
+            if saved_parent_col is not None:
+                sliding_norm["parent_event_id"] = saved_parent_col
+        else:
+            wash_ids = sliding_norm.loc[sliding_norm["pkpd_epoch"] == "washout", "event_id"].unique().tolist()
+            sliding_norm = detrend_rundown(
+                sliding_norm,
+                sliding_anchor,
+                value_column="firing_rate_hz",
+                entity_columns=("recording_id", "unit_id"),
+                method=applied_detrend,
+                washout_event_ids=wash_ids,
+            )
         effect_col = "firing_rate_hz_detrended_log2fc"
     elif applied_detrend == "vehicle_cohort_curve":
         rec_meta = bundle.recordings.copy()

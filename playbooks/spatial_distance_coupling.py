@@ -194,7 +194,7 @@ def _estimate_exponential_decay_lambda_um(
     max_lam = 10_000.0
     short_mask = d <= float(np.percentile(d, 25))
     long_mask = d >= float(np.percentile(d, 75))
-    c_inf_init = float(np.clip(np.nanmedian(v[long_mask]) if np.any(long_mask) else 0.0, 0.0, 0.4))
+    c_inf_init = float(np.clip(np.nanmedian(v[long_mask]) if np.any(long_mask) else 0.0, -0.15, 0.4))
     short_med = float(np.nanmedian(v[short_mask])) if np.any(short_mask) else float(np.nanmax(v))
     c0_init = float(np.clip(short_med - c_inf_init, 0.02, 1.5))
     lam_init = float(np.clip(np.nanmedian(d), 25.0, 2000.0))
@@ -205,40 +205,74 @@ def _estimate_exponential_decay_lambda_um(
     def _exp_3p(dist: np.ndarray, c0: float, lam: float, c_inf: float) -> np.ndarray:
         return c_inf + c0 * np.exp(-dist / np.maximum(lam, 1e-3))
 
-    try:
-        if len(d) >= 6:
-            popt, _ = curve_fit(
-                _exp_3p,
-                d,
-                v,
-                p0=[c0_init, lam_init, c_inf_init],
-                bounds=([1e-4, min_lam, 0.0], [2.0, max_lam, 0.5]),
-                maxfev=5000,
-            )
-            c0_hat, lam_hat, c_inf_hat = float(popt[0]), float(popt[1]), float(popt[2])
-            pred = _exp_3p(d, c0_hat, lam_hat, c_inf_hat)
-        else:
-            popt, _ = curve_fit(
-                _exp_2p,
-                d,
-                v,
-                p0=[max(0.02, short_med), lam_init],
-                bounds=([1e-4, min_lam], [2.0, max_lam]),
-                maxfev=4000,
-            )
-            c0_hat, lam_hat = float(popt[0]), float(popt[1])
-            pred = _exp_2p(d, c0_hat, lam_hat)
-        if not (np.isfinite(c0_hat) and np.isfinite(lam_hat)):
+    def _fit_curve(
+        x_arr: np.ndarray,
+        y_arr: np.ndarray,
+        *,
+        min_r2: float,
+        min_c0: float,
+    ) -> float:
+        try:
+            if len(x_arr) >= 6:
+                popt, _ = curve_fit(
+                    _exp_3p,
+                    x_arr,
+                    y_arr,
+                    p0=[c0_init, lam_init, c_inf_init],
+                    bounds=([1e-4, min_lam, -0.25], [2.0, max_lam, 0.5]),
+                    maxfev=5000,
+                )
+                c0_hat, lam_hat, c_inf_hat = float(popt[0]), float(popt[1]), float(popt[2])
+                pred = _exp_3p(x_arr, c0_hat, lam_hat, c_inf_hat)
+            else:
+                popt, _ = curve_fit(
+                    _exp_2p,
+                    x_arr,
+                    y_arr,
+                    p0=[max(0.02, short_med), lam_init],
+                    bounds=([1e-4, min_lam], [2.0, max_lam]),
+                    maxfev=4000,
+                )
+                c0_hat, lam_hat = float(popt[0]), float(popt[1])
+                pred = _exp_2p(x_arr, c0_hat, lam_hat)
+            if not (np.isfinite(c0_hat) and np.isfinite(lam_hat)):
+                return float("nan")
+            if c0_hat < min_c0 or not (min_lam * 1.05 < lam_hat < max_lam * 0.95):
+                return float("nan")
+            ss_tot = float(np.sum((y_arr - float(np.mean(y_arr))) ** 2))
+            ss_res = float(np.sum((y_arr - pred) ** 2))
+            if ss_tot <= 1e-12 or (1.0 - ss_res / ss_tot) < min_r2:
+                return float("nan")
+            return lam_hat
+        except (RuntimeError, ValueError, TypeError, FloatingPointError):
             return float("nan")
-        if c0_hat < 0.01 or not (min_lam * 1.05 < lam_hat < max_lam * 0.95):
-            return float("nan")
-        ss_tot = float(np.sum((v - float(np.mean(v))) ** 2))
-        ss_res = float(np.sum((v - pred) ** 2))
-        if ss_tot <= 1e-12 or (1.0 - ss_res / ss_tot) < 0.25:
-            return float("nan")
-        return lam_hat
-    except (RuntimeError, ValueError, TypeError, FloatingPointError):
-        return float("nan")
+
+    raw_lam = _fit_curve(d, v, min_r2=0.25, min_c0=0.01)
+    if np.isfinite(raw_lam):
+        return raw_lam
+
+    # Distance-quantile binned median fallback for noisy high-density pairwise scatter:
+    # requires >=15 pairs across >=5 distinct distance bins and binned R^2 >= 0.50 (preserving NaN on flat noise).
+    if len(d) >= 15:
+        n_qbins = min(10, max(6, len(d) // 5))
+        edges = np.unique(np.quantile(d, np.linspace(0.0, 1.0, n_qbins + 1)))
+        if len(edges) >= 6:
+            bin_idx = np.clip(np.digitize(d, edges[1:-1], right=True), 0, len(edges) - 2)
+            d_bins: list[float] = []
+            v_bins: list[float] = []
+            for b in range(len(edges) - 1):
+                m = bin_idx == b
+                if int(np.count_nonzero(m)) >= 2:
+                    d_bins.append(float(np.median(d[m])))
+                    v_bins.append(float(np.median(v[m])))
+            if len(d_bins) >= 5 and float(np.std(d_bins)) >= 10.0:
+                return _fit_curve(
+                    np.asarray(d_bins, dtype=float),
+                    np.asarray(v_bins, dtype=float),
+                    min_r2=0.50,
+                    min_c0=0.02,
+                )
+    return float("nan")
 
 
 def _render_spatial_coupling_figure(
@@ -381,17 +415,29 @@ def run_spatial_distance_coupling(
         if "phase" not in rec_ev.columns:
             rec_ev["phase"] = rec_ev["condition"]
 
+        unit_ch_map = bundle.unit_channel_map(rec_id) or None
         measured = clock.measure_spike_trains(
             trains,
             rec_ev,
             entity_column="unit_id",
             window_id_column="event_id",
+            entity_channels=unit_ch_map,
         ).merge(coords_df, on="unit_id", how="left")
         unit_rate_parts.append(measured)
 
+        dup_excl_ids = (
+            set(
+                units_df.loc[
+                    units_df["duplicate_candidate_exclude"].fillna(False).astype(bool), "unit_id"
+                ].astype(str)
+            )
+            if not units_df.empty and "duplicate_candidate_exclude" in units_df.columns
+            else set()
+        )
+        sttc_trains = {uid: t for uid, t in trains.items() if str(uid) not in dup_excl_ids}
         spike_rows = [
             pd.DataFrame({"recording_id": rec_id, "unit_id": str(uid), "time_s": np.asarray(t, dtype=float)})
-            for uid, t in trains.items()
+            for uid, t in sttc_trains.items()
             if len(t)
         ]
         spikes_df = (
@@ -399,7 +445,7 @@ def run_spatial_distance_coupling(
             if spike_rows
             else pd.DataFrame(columns=["recording_id", "unit_id", "time_s"])
         )
-        dynamic_max_pairs = max(250_000, len(trains) * max(0, len(trains) - 1) // 2 + 1)
+        dynamic_max_pairs = max(250_000, len(sttc_trains) * max(0, len(sttc_trains) - 1) // 2 + 1)
         edges = compute_sttc_edges(
             spikes_df,
             rec_ev,

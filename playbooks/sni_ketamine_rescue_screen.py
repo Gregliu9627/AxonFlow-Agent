@@ -329,16 +329,29 @@ def run_sni_ketamine_rescue_screen(
             retained_channel_ids=good_ch,
         )
         trains = bundle.unit_spike_trains(rec_id, quality_tiers=quality_tiers)
+        units_meta = bundle.curated_units(rec_id, quality_tiers=quality_tiers)
+        dup_excl_ids = (
+            set(
+                units_meta.loc[
+                    units_meta["duplicate_candidate_exclude"].fillna(False).astype(bool), "unit_id"
+                ].astype(str)
+            )
+            if not units_meta.empty and "duplicate_candidate_exclude" in units_meta.columns
+            else set()
+        )
+        net_trains = {uid: sp for uid, sp in trains.items() if str(uid) not in dup_excl_ids}
         rec_ev = bundle.events.loc[bundle.events["recording_id"].astype(str) == str(rec_id)].copy()
         if "phase" not in rec_ev.columns:
             rec_ev["phase"] = rec_ev["condition"]
 
+        unit_ch_map = bundle.unit_channel_map(rec_id) or None
         stationarity_rows.append(anchor.audit_stationarity(clock, trains))
         measured = clock.measure_spike_trains(
             trains,
             rec_ev,
             entity_column="unit_id",
             window_id_column="event_id",
+            entity_channels=unit_ch_map,
         )
         if measured.empty:
             measured["stage_label"] = pd.Series(dtype="object")
@@ -368,7 +381,7 @@ def run_sni_ketamine_rescue_screen(
         )
         net_summary = _compute_recording_network_metrics(
             rec_id,
-            trains,
+            net_trains,
             rec_ev,
             clock.excluded_intervals,
             baseline_phases=rec_base_phases,
@@ -514,28 +527,56 @@ def run_sni_ketamine_rescue_screen(
 
     # 2. Multi-dimensional Sham/SNI Disease Axis + Ketamine Rescue + Toxicity Penalty
     # Select trajectory features strictly from baseline rows of the healthy/disease training groups
-    # (zero post-treatment leakage; unrelated third groups cannot drop valid training features).
+    # (zero post-treatment leakage; allow >=70% baseline coverage with baseline-only median imputation
+    # so a single sparse 1-SUA slice with NaN network_bursts/STTC does not drop network features).
     base_train_rows = subject_df.loc[
         (subject_df["analysis_label"] == "baseline")
         & subject_df["group"].astype(str).isin([str(healthy_group), str(disease_group)])
     ]
     if base_train_rows.empty:
         base_train_rows = subject_df.loc[subject_df["analysis_label"] == "baseline"]
-    candidate_features = [
-        c
-        for c in (
-            "firing_rate_hz",
-            "burst_rate_per_min",
-            "active_entity_fraction",
-            "network_bursts_per_min",
-            "mean_sttc",
+    candidate_features: list[str] = []
+    for c in (
+        "firing_rate_hz",
+        "burst_rate_per_min",
+        "active_entity_fraction",
+        "network_bursts_per_min",
+        "mean_sttc",
+    ):
+        if c not in subject_df.columns or base_train_rows.empty:
+            continue
+        cov = float(base_train_rows[c].notna().mean())
+        if cov < 0.70:
+            continue
+        h_ok = int(base_train_rows.loc[base_train_rows["group"].astype(str) == str(healthy_group), c].notna().sum())
+        d_ok = int(base_train_rows.loc[base_train_rows["group"].astype(str) == str(disease_group), c].notna().sum())
+        has_both_groups = (
+            (base_train_rows["group"].astype(str) == str(healthy_group)).any()
+            and (base_train_rows["group"].astype(str) == str(disease_group)).any()
         )
-        if c in subject_df.columns
-        and base_train_rows[c].notna().all()
-    ]
+        if has_both_groups and (h_ok < 2 or d_ok < 2):
+            continue
+        if int(base_train_rows[c].notna().sum()) < 2:
+            continue
+        candidate_features.append(c)
+
+    subject_df_for_rescue = subject_df.copy()
+    imputed_feature_counts: dict[str, int] = {}
+    base_row_mask = subject_df_for_rescue["analysis_label"].astype(str) == "baseline"
+    for c in candidate_features:
+        # Impute sparse NaNs strictly on baseline rows (zero post-treatment leakage AND
+        # preserves post-treatment missingness so score_drug_rescue_trajectories records
+        # n_post_features_missing on silenced/toxic arms).
+        missing_base = base_row_mask & subject_df_for_rescue[c].isna()
+        if missing_base.any():
+            base_med = float(pd.to_numeric(base_train_rows[c], errors="coerce").median())
+            if np.isfinite(base_med):
+                subject_df_for_rescue.loc[missing_base, c] = base_med
+                imputed_feature_counts[c] = int(missing_base.sum())
+
     sync_col = "mean_sttc" if "mean_sttc" in subject_df.columns else None
     scores_df, model_info = engine.score_drug_rescue_trajectories(
-        subject_df,
+        subject_df_for_rescue,
         feature_columns=candidate_features,
         healthy_group=healthy_group,
         disease_group=disease_group,
@@ -550,6 +591,7 @@ def run_sni_ketamine_rescue_screen(
         hypersynchrony_z_max=hypersynchrony_z_max,
         weights=weights,
     )
+    model_info["baseline_median_imputed_cells"] = imputed_feature_counts
     _write_pair(out, "subject_rescue_scores", scores_df)
 
     # 3. Compound/Arm-level ranking summary with deterministic 2,000-draw subject-bootstrap 95% CIs

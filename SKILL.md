@@ -1,11 +1,11 @@
 ---
 name: axonflow-agent
-description: AI research agent for MaxWell MaxOne HD-MEA pharmacology, evoked stimulation (electrical/optogenetic/high-K+), longitudinal drift diagnosis, and personalized drug-screening modeling (Sham/SNI + Ketamine rescue trajectories). Powered by the locked scientific core `axonflow==2.0.5` (zero algorithm fork). Use for Chinese or English requests involving MEA分析、MUA下降/信号漂移排查、电刺激/光遗传/高钾挑战分析、SNI疾病模型与Ketamine药物逆转评分、自定义时间窗动力学、距离依赖功能连接、SUA人工波形审核闭环.
+description: AI research agent for MaxWell MaxOne HD-MEA pharmacology, evoked stimulation (electrical/optogenetic/high-K+), longitudinal drift diagnosis, and personalized drug-screening modeling (Sham/SNI + Ketamine rescue trajectories). Powered by the locked scientific core `axonflow==2.0.6` (zero algorithm fork). Use for Chinese or English requests involving MEA分析、MUA下降/信号漂移排查、电刺激/光遗传/高钾挑战分析、SNI疾病模型与Ketamine药物逆转评分、自定义时间窗动力学、距离依赖功能连接、SUA人工波形审核闭环.
 ---
 
 # AxonFlow Agent (`axonflow-agent`)
 
-This skill pairs **deterministic, bit-identical upstream signal processing** (via the shared core package `axonflow==2.0.5`) with **bespoke, study-design-aware downstream modeling** built strictly on invariant-enforcing primitives (`maxone_mea.downstream`).
+This skill pairs **deterministic, bit-identical upstream signal processing** (via the shared core package `axonflow==2.0.6`) with **bespoke, study-design-aware downstream modeling** built strictly on invariant-enforcing primitives (`maxone_mea.downstream`).
 
 > **Zero-Fork Rule**: Never write ad-hoc raw-H5 filtering, homemade spike sorters, or unmasked rate calculations. Upstream always runs through `mea` (`maxone_mea.cli`) to produce a hash-locked `derivatives/bundle_lock.json`. All personalized downstream scripts must consume `load_canonical_bundle()` and `maxone_mea.downstream` primitives, then pass `scripts/validate_custom_analysis.py`.
 

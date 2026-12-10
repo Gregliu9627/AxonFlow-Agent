@@ -144,7 +144,7 @@ def _write_curated_recording(
 # 1. Cross-Repo Version Pinning (`2.0.1`) & Deep Documentation Code-Block Audit (#16)
 # --------------------------------------------------------------------------- #
 def test_cross_repo_version_pin_and_deep_markdown_command_audit() -> None:
-    assert maxone_mea.__version__ == "2.0.5"
+    assert maxone_mea.__version__ == "2.0.6"
     req_text = (SKILL_ROOT / "requirements.txt").read_text(encoding="utf-8")
     assert f"axonflow @ git+https://github.com/Gregliu9627/AxonFlow.git@v{maxone_mea.__version__}" in req_text
 
@@ -182,6 +182,8 @@ def test_cross_repo_version_pin_and_deep_markdown_command_audit() -> None:
         "axonflow==2.0.2",
         "axonflow==2.0.3",
         "axonflow==2.0.4",
+        "axonflow==2.0.5",
+        "@v2.0.5",
     )
     for md_path in md_files:
         content = md_path.read_text(encoding="utf-8")
@@ -2151,3 +2153,164 @@ def test_v205_real_postprocess_schema_and_validator_closure(tmp_path: Path) -> N
     codes_vn = {i["code"] for i in issues_vn}
     assert not ok_vn
     assert {"PSEUDOREPLICATION_VIOLATION", "UNMASKED_VALID_DURATION_DENOMINATOR"} <= codes_vn
+
+
+def test_v206_agent_validator_and_playbook_hardening(tmp_path: Path) -> None:
+    """Verify Zero-Fork validator wrapper + v2.0.6 playbook fixes."""
+    from maxone_mea.downstream import validator as core_validator
+
+    # 1) Zero-Fork identity: AxonFlow-Agent wrapper re-exports core maxone_mea.downstream.validator
+    assert validate_custom_analysis.validate_custom_analysis_dir is core_validator.validate_custom_analysis_dir
+    assert validate_custom_analysis.main is core_validator.main
+
+    # 2) sliding_window_pkpd: single drug bin yields t50_onset_s = NaN (no single-bin onset fabrication)
+    one_drug_bin = pd.DataFrame(
+        [
+            {"pkpd_epoch": "baseline", "start_s": 0.0, "stop_s": 30.0, "center_s": 15.0, "valid_duration_s": 30.0, "firing_rate_hz": 4.0, "firing_rate_hz_baseline": 4.0, "firing_rate_hz_log2fc_vs_baseline": 0.0},
+            {"pkpd_epoch": "drug", "start_s": 30.0, "stop_s": 60.0, "center_s": 45.0, "valid_duration_s": 30.0, "firing_rate_hz": 1.0, "firing_rate_hz_baseline": 4.0, "firing_rate_hz_log2fc_vs_baseline": -2.0},
+        ]
+    )
+    kin_1 = sliding_window_pkpd._summarize_entity_kinetics(
+        one_drug_bin, effect_col="firing_rate_hz_log2fc_vs_baseline"
+    )
+    assert np.isnan(kin_1["t50_onset_s"])
+
+    # 3) spatial_distance_coupling: negative c_inf + noisy high-density binned fallback vs flat noise NaN
+    rng = np.random.default_rng(2026)
+    d_noisy = np.linspace(25.0, 900.0, 120)
+    # True exponential decay with lambda=200 um, negative baseline c_inf=-0.05, plus realistic pair scatter
+    y_noisy = -0.05 + 0.30 * np.exp(-d_noisy / 200.0) + rng.normal(0.0, 0.14, size=len(d_noisy))
+    lam_noisy = spatial_distance_coupling._estimate_exponential_decay_lambda_um(d_noisy, y_noisy)
+    assert np.isfinite(lam_noisy) and 80.0 < lam_noisy < 500.0
+
+    # Pure flat noise MUST still return NaN (binned R^2 >= 0.50 protects against false decay fits)
+    y_flat = rng.normal(0.05, 0.15, size=len(d_noisy))
+    lam_flat = spatial_distance_coupling._estimate_exponential_decay_lambda_um(d_noisy, y_flat)
+    assert np.isnan(lam_flat)
+
+    # 4) End-to-end overlapping sliding-window detrend + duplicate exclusion in sni_ketamine & spatial_distance
+    deriv = tmp_path / "deriv_v206"
+    (deriv / "metadata").mkdir(parents=True)
+    rec_rows, ev_rows = [], []
+    specs = [
+        ("sham_0", "S0", "Sham", "Vehicle", False),
+        ("sham_1", "S1", "Sham", "Vehicle", False),
+        ("sham_2", "S2", "Sham", "Vehicle", True),   # 1-SUA sparse slice -> NaN network features, >=70% coverage kept!
+        ("sham_3", "S3", "Sham", "Vehicle", False),
+        ("sni_v0", "D0", "SNI", "Vehicle", False),
+        ("sni_v1", "D1", "SNI", "Vehicle", False),
+        ("sni_k0", "D2", "SNI", "Ketamine", False),
+        ("sni_k1", "D3", "SNI", "Ketamine", False),
+    ]
+    for rid, sid, grp, arm, sparse_1unit in specs:
+        rec_rows.append(
+            {
+                "recording_id": rid,
+                "recording_path": f"/arch/{rid}.h5",
+                "experimental_unit_id": rid,
+                "subject_id": sid,
+                "group": grp,
+                "treatment_arm": arm,
+                "duration_s": 180.0,
+            }
+        )
+        for ev_id, ph, role, s0, s1 in (
+            ("e1", "baseline", "baseline", 0.0, 60.0),
+            ("e2", "drug_post", "drug", 60.0, 120.0),
+            ("e3", "washout", "washout", 120.0, 180.0),
+        ):
+            ev_rows.append(
+                {"recording_id": rid, "event_id": ev_id, "phase": ph, "condition": ph, "role": role, "start_s": s0, "stop_s": s1}
+            )
+        rec_root = deriv / "recordings" / rid
+        for sub in ("qc", "artifacts", "spikes/kilosort4/sua", "spikes/kilosort4/features"):
+            (rec_root / sub).mkdir(parents=True)
+        pd.DataFrame([{"channel_id": str(c), "is_good": True, "x_um": float(c * 50), "y_um": 0.0} for c in range(4)]).to_parquet(
+            rec_root / "qc" / "channel_qc.parquet", index=False
+        )
+        pd.DataFrame(columns=["recording_id", "channel_id", "start_s", "stop_s", "reason", "source"]).to_parquet(
+            rec_root / "artifacts" / "bad_intervals.parquet", index=False
+        )
+        (rec_root / "artifacts" / "artifact_scan_summary.json").write_text(
+            json.dumps({"full_recording_scanned": True, "scan_duration_s": 180.0, "recording_duration_s": 180.0}),
+            encoding="utf-8",
+        )
+        u_specs = [("u1", 0.0, 0.0, False)] if sparse_1unit else [
+            ("u1", 0.0, 0.0, False),
+            ("u2", 80.0, 0.0, False),
+            ("u3", 300.0, 0.0, False),
+            ("u_dup", 25.0, 0.0, True),  # duplicate candidate MUST be excluded from STTC edges!
+        ]
+        qm_rows, wf_rows, sp_rows = [], [], []
+        base_r = 2.0 if grp == "Sham" else 6.0
+        post_r = 2.2 if (grp == "Sham" or arm == "Ketamine") else 5.8
+        wash_r = 2.0 if grp == "Sham" else 5.0
+        shared_sp = np.sort(
+            np.concatenate(
+                [
+                    _poisson_spikes(rng, 0.0, 60.0, base_r),
+                    _poisson_spikes(rng, 60.0, 120.0, post_r),
+                    _poisson_spikes(rng, 120.0, 180.0, wash_r),
+                ]
+            )
+        )
+        for uid, ux, uy, is_dup in u_specs:
+            sp_u = shared_sp if is_dup else np.sort(
+                np.concatenate(
+                    [
+                        _poisson_spikes(rng, 0.0, 60.0, base_r),
+                        _poisson_spikes(rng, 60.0, 120.0, post_r),
+                        _poisson_spikes(rng, 120.0, 180.0, wash_r),
+                    ]
+                )
+            )
+            qm_rows.append(
+                {
+                    "unit_id": uid,
+                    "quality_tier": "SUA_strict",
+                    "quality_tier_enhanced": "SUA_strict",
+                    "num_spikes": len(sp_u),
+                    "duplicate_candidate_exclude": is_dup,
+                }
+            )
+            wf_rows.append({"unit_id": uid, "unit_x_um": ux, "unit_y_um": uy})
+            for ts in sp_u:
+                sp_rows.append({"unit_id": uid, "time_s": float(ts)})
+        auto_p = rec_root / "spikes/kilosort4/sua" / AUTOMATIC_METRICS_NAME
+        auto_df = pd.DataFrame(qm_rows)
+        auto_df.to_parquet(auto_p, index=False)
+        cur_df = auto_df.copy()
+        cur_df[SOURCE_METRICS_HASH_COLUMN] = metrics_file_sha256(auto_p)
+        cur_df.to_parquet(rec_root / "spikes/kilosort4/sua" / CURATED_METRICS_NAME, index=False)
+        pd.DataFrame(wf_rows).to_parquet(rec_root / "spikes/kilosort4/sua/unit_waveform_features.parquet", index=False)
+        pd.DataFrame(sp_rows).to_parquet(rec_root / "spikes/kilosort4/features/sorted_unit_spikes.parquet", index=False)
+
+    pd.DataFrame(rec_rows).to_csv(deriv / "metadata" / "recordings.csv", index=False)
+    pd.DataFrame(ev_rows).to_csv(deriv / "metadata" / "events.csv", index=False)
+    freeze_canonical_bundle(deriv, sorter="kilosort4")
+
+    # Playbook 1: >=70% coverage retains network features despite sham_2 having NaN network_bursts_per_min
+    out_p1 = tmp_path / "out_p1_v206"
+    sni_ketamine_rescue_screen.run_sni_ketamine_rescue_screen(deriv, out_p1, minimum_n_for_test=4)
+    audit_p1 = json.loads((out_p1 / "disease_rescue_model_audit.json").read_text(encoding="utf-8"))
+    assert "network_bursts_per_min" in audit_p1["feature_columns"]
+    assert "mean_sttc" in audit_p1["feature_columns"]
+    ok_p1, iss_p1 = validate_custom_analysis.validate_custom_analysis_dir(out_p1, deriv)
+    assert ok_p1, f"Playbook 1 failed validator: {iss_p1}"
+
+    # Playbook 2: overlapping sliding windows (window=30, step=15) + baseline_washout_linear uses protocol anchors
+    out_p2 = tmp_path / "out_p2_v206"
+    sliding_window_pkpd.run_sliding_window_pkpd(
+        deriv, out_p2, window_s=30.0, step_s=15.0, detrend_method="baseline_washout_linear", minimum_n_for_test=4
+    )
+    ok_p2, iss_p2 = validate_custom_analysis.validate_custom_analysis_dir(out_p2, deriv)
+    assert ok_p2, f"Playbook 2 overlapping detrend failed validator: {iss_p2}"
+
+    # Playbook 3: duplicate_candidate_exclude unit (`u_dup`) is excluded from STTC edges while retained in unit grid
+    out_p3 = tmp_path / "out_p3_v206"
+    spatial_distance_coupling.run_spatial_distance_coupling(deriv, out_p3, minimum_n_for_test=4)
+    edges_p3 = pd.read_parquet(out_p3 / "pairwise_distance_sttc_edges.parquet")
+    assert "u_dup" not in set(edges_p3["source"]) | set(edges_p3["target"])
+    ok_p3, iss_p3 = validate_custom_analysis.validate_custom_analysis_dir(out_p3, deriv)
+    assert ok_p3, f"Playbook 3 failed validator: {iss_p3}"
+
