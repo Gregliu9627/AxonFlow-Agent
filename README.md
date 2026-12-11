@@ -1,60 +1,68 @@
 # AxonFlow-Agent
 
-**Version 2.0.6** · Companion AI Research Agent for [AxonFlow](https://github.com/Gregliu9627/AxonFlow)
+**Version 2.0.7** · Companion AI Research Agent for [AxonFlow](https://github.com/Gregliu9627/AxonFlow) (`axonflow-mea==2.0.7`)
 
-`AxonFlow-Agent` 是一个面向高密度微电极阵列（HD-MEA，当前内置 MaxWell MaxOne 完整支持并支持平台扩展）的**通用 AI 科研分析技能包（Agent Skill）**。
+`AxonFlow-Agent` is a general-purpose **AI Research Agent Skill and guardrailed downstream analysis playbook package** (PyPI: `axonflow-agent`) for high-density microelectrode array (HD-MEA) electrophysiology, featuring full built-in support for MaxWell MaxOne/MaxTwo recordings and platform extensibility via SpikeInterface.
 
-用户只需在熟悉的 AI 对话框里提供原始 `.h5` 文件夹并描述自己的实验设计，AI 即可调用锁定版本的 [`AxonFlow`](https://github.com/Gregliu9627/AxonFlow)（`axonflow==2.0.6`）完成从数据预检、质控漂移诊断、全记录 Spike Sorting 到个性化下游统计建模与论文 Methods 草稿生成的全流程；并在关键的**人工波形审核环节自动暂停**，等待研究者在浏览器中完成逐单元核查后再继续后续分析。
-
----
-
-## 一、端到端分析流程总览
-
-![AxonFlow-Agent 端到端 HD-MEA 科研分析工作流](assets/workflow_overview.svg)
-
-下载 [高清 PNG（6960 × 6840）](assets/workflow_overview.png) · [可编辑 SVG](assets/workflow_overview.svg) · [矢量 PDF](assets/workflow_overview.pdf)
-
-### 核心设计原则（不可绕过的科研护栏）
-- **零算法分叉（Zero-Fork）**：所有滤波、坏通道降级、伪迹掩膜、刺激消隐与分选均由共享核心 `axonflow==2.0.6` 本地执行，与人类直接运行 `AxonFlow` CLI 逐比特一致。
-- **强制人工审核停机**：到达 `spike_waveform_review.html` 时，AI 规则（[`SKILL.md`](SKILL.md)）与底层代码双重拦截，必须由研究者亲自审核并导出带 SHA-256 指纹的 CSV 才能锁定数据包。
-- **生物学重复与有效时间严谨性**：严格区分独立动物/切片（`subject_id`）与神经元/电极，禁止伪重复；所有放电率均按扣除掩膜与脉冲消隐后的 `valid_duration_s` 计算，并保留完整零放电单元网格。
-- **数据不出本地**：原始 `.raw.h5` 仅在本地电脑或实验室 GPU 服务器处理，不会上传至云端大模型。
+Simply open your preferred AI chat client, point to your local folder of raw `.h5` recordings, and describe your experimental design. The agent orchestrates the version-locked scientific core [`AxonFlow`](https://github.com/Gregliu9627/AxonFlow) (`axonflow-mea==2.0.7`) from protocol verification, QC/drift diagnostics, and full-recording spike sorting through bespoke downstream statistical modeling and publication-ready Methods drafts — **automatically pausing at the mandatory human waveform curation gate** until you inspect units in the browser and return the signed review CSV.
 
 ---
 
-## 二、常见疑问：AI 对话框是什么？需要填大模型 API 吗？
+## 1. End-to-End Analysis Workflow
 
-- **不需要在本仓库配置任何大模型 API Key，也不需要自己部署网页服务。**
-- `AxonFlow-Agent` 遵循开放的 **Agent Skill** 标准（[`SKILL.md`](SKILL.md) + [`agents/openai.yaml`](agents/openai.yaml)），可直接加载到你常用的 AI 终端或 IDE 对话框中：
-  - **Antigravity** / **Claude Code** / **OpenAI Codex CLI**（终端对话框）
-  - **Cursor** / **Windsurf** / **VS Code Agent**（IDE 侧边栏对话框）
-- 模型调用直接复用你客户端已有的登录账号或模型配置；若不连接任何 AI，仓库中的 [`playbooks/`](playbooks) 与 [`scripts/validate_custom_analysis.py`](scripts/validate_custom_analysis.py) 也可离线纯命令行直接运行。
+![AxonFlow-Agent End-to-End HD-MEA Research Workflow](https://raw.githubusercontent.com/Gregliu9627/AxonFlow-Agent/main/assets/workflow_overview.svg)
+
+Download: [High-Res PNG (6960 × 6840)](https://github.com/Gregliu9627/AxonFlow-Agent/blob/main/assets/workflow_overview.png) · [Editable SVG](https://github.com/Gregliu9627/AxonFlow-Agent/blob/main/assets/workflow_overview.svg) · [Vector PDF](https://github.com/Gregliu9627/AxonFlow-Agent/blob/main/assets/workflow_overview.pdf)
+
+### Core Scientific Guardrails (Non-Bypassable)
+- **Zero Algorithm Fork**: All filtering, closed-loop bad-channel demotion, artifact masking, stimulus blanking, and spike sorting execute locally via the shared core `axonflow-mea==2.0.7`, remaining bit-identical to human-run `AxonFlow` CLI sessions.
+- **Mandatory Human Waveform Review Halt**: At `spike_waveform_review.html`, both the skill protocol ([`SKILL.md`](https://github.com/Gregliu9627/AxonFlow-Agent/blob/main/SKILL.md)) and the underlying core refuse to proceed until a researcher reviews candidate units and supplies the SHA-256-fingerprinted review CSV.
+- **Biological Replication & Valid-Time Rigor**: Strictly separates independent animals/slices (`subject_id`) from neurons and electrodes (blocking pseudoreplication), divides all firing rates by mask- and pulse-blank-adjusted `valid_duration_s`, and preserves complete zero-firing rectangular unit grids.
+- **100% Local Data Processing**: Raw `.raw.h5` recordings stay strictly on your local workstation or lab GPU server and are never uploaded to cloud models.
 
 ---
 
-## 三、快速开始（3 步上手）
+## 2. FAQ: What Is an AI Chat Client? Do I Need an LLM API Key?
 
-### 第 1 步：安装计算核心 `AxonFlow`
+- **No LLM API key configuration or web server deployment is required in this repository.**
+- `AxonFlow-Agent` follows the open **Agent Skill** standard ([`SKILL.md`](https://github.com/Gregliu9627/AxonFlow-Agent/blob/main/SKILL.md) + [`agents/openai.yaml`](https://github.com/Gregliu9627/AxonFlow-Agent/blob/main/agents/openai.yaml)) and plugs directly into your existing AI terminal or IDE assistant:
+  - **Antigravity** / **Claude Code** / **OpenAI Codex CLI** (terminal chat clients)
+  - **Cursor** / **Windsurf** / **VS Code Agent** (IDE chat sidebars)
+- Model inference reuses your existing client account or model settings. Without any AI client at all, the `axonflow-agent` CLI, [`playbooks/`](https://github.com/Gregliu9627/AxonFlow-Agent/tree/main/playbooks), and [`scripts/validate_custom_analysis.py`](https://github.com/Gregliu9627/AxonFlow-Agent/blob/main/scripts/validate_custom_analysis.py) also run completely offline from the command line.
 
+---
+
+## 3. Quickstart (Dual-Mode Installation)
+
+### Option A (Recommended): Install from PyPI and deploy the Skill
 ```bash
-git clone https://github.com/Gregliu9627/AxonFlow.git
-cd AxonFlow
-conda env create -f environment.yml
-conda activate mea-analysis
-python -m pip install --no-deps -e .
+# 1) Install the version-locked computation core and companion Agent package (CLI + 3 playbooks)
+pip install "axonflow-mea[sorting]==2.0.7" "axonflow-agent==2.0.7"
 
-# 检查 Python、CUDA GPU、已安装分选器与可用磁盘空间
+# 2) Deploy the bundled Skill into your AI client's skills directory
+#    (supported targets: antigravity / claude / codex / cursor)
+axonflow-agent install-skill --target antigravity
+# Or target another client / custom path:
+# axonflow-agent install-skill --target claude
+# axonflow-agent install-skill --target codex
+# axonflow-agent install-skill --target cursor
+# axonflow-agent install-skill --dest /custom/path/axonflow-agent
+
+# 3) Verify core/skill version alignment, Python, CUDA GPU, installed sorters, and free disk space
+axonflow-agent doctor
+axonflow-agent list-playbooks
 mea doctor --dir .
 ```
 
-> 安装后 `axonflow` 与 `mea` 为等价 CLI 命令；如需绘图请确保环境已安装 `matplotlib>=3.8`（见 [`requirements.txt`](requirements.txt)）。
+> After installation, `axonflow-mea`, `axonflow`, and `mea` are equivalent upstream CLI entry points; `axonflow-agent` provides `install-skill`, `doctor`, `list-playbooks`, `validate`, `rescue-screen`, `sliding-pkpd`, and `spatial-coupling`.
 
-### 第 2 步：安装技能包到你的 AI 客户端
-
-按你使用的工具任选一行克隆到对应 Skills 目录：
-
+### Option B: Clone directly from Git into your AI Skills directory
 ```bash
-# Antigravity / 通用 Agents（推荐默认路径）
+# Step 1: Install the locked AxonFlow core
+pip install "axonflow-mea[sorting]==2.0.7" "matplotlib>=3.8"
+
+# Step 2: Clone into the skills directory for your AI client
+# Antigravity / generic Agents (recommended default path)
 git clone https://github.com/Gregliu9627/AxonFlow-Agent.git ~/.agents/skills/axonflow-agent
 
 # Claude Code
@@ -63,56 +71,72 @@ git clone https://github.com/Gregliu9627/AxonFlow-Agent.git ~/.claude/skills/axo
 # OpenAI Codex CLI
 git clone https://github.com/Gregliu9627/AxonFlow-Agent.git ~/.codex/skills/axonflow-agent
 
-# Cursor / Windsurf（按 IDE 配置在工作区或全局 Skills 目录加载 `SKILL.md`）
+# Cursor / Windsurf (workspace or global skills directory)
 git clone https://github.com/Gregliu9627/AxonFlow-Agent.git .cursor/skills/axonflow-agent
 ```
 
-### 第 3 步：打开 AI 对话框，直接描述数据路径与实验设计
-
-新开对话框后，直接用中文或英文发送你的数据目录和实验设计即可开始端到端分析。跑到人工波形审核页后 AI 会自动停下，等你审核完把导出的 `manual_waveform_review.csv` 路径发回对话框，AI 即自动接力完成下游分析与报告生成。
-
----
-
-## 四、典型使用示例（从通用到高阶）
-
-### 示例 1：常规药理实验（端到端全自动 + 人工审核停机）
-> 「使用 `$axonflow-agent` 对 `/data/pharma_cohort/` 里的 MaxOne H5 数据做全流程分析。实验设计是基线 20 分钟、给药 20 分钟、洗脱 20 分钟，分成 Vehicle 和 Drug 两组，同动物切片编号见文件名。先跑预检看质控和漂移，再跑分选，等我审完波形后做给药-洗脱与 Vehicle 对照统计。」
-
-### 示例 2：长时程记录 MUA 整体下滑诊断
-> 「使用 `$axonflow-agent` 检查 `/data/long_recording/` 里的几条长时程 H5，后半段 MUA 明显下降，帮我跑预检并判断主要是 Z 轴贴壁松弛、底噪漂移还是真实生理衰减，给出下游校正建议。」
-
-### 示例 3：抑制剂 + 电刺激 / 光遗传脉冲 / 高钾去极化挑战
-> 「使用 `$axonflow-agent` 分析 `/data/evoked_blocker/` 里的切片记录：先基线、再加突触阻断剂、期间施加 20 Hz 脉冲刺激，最后加高钾（High-K+）验证切片存活。请启用脉冲消隐保护 2–50 ms 诱发响应，并保护高钾去极化阻滞期神经元不被误剔。」
-
-### 示例 4：进阶自定义建模（多组疾病表型筛选 / 滑窗动力学 / 空间耦合）
-> 「我已经审完波形并锁定了 `/data/sni_screen/derivatives`。请用 `$axonflow-agent` 对这个多组队列（例如 Sham/SNI 疾病模型 + 阳性对照药如 Ketamine + 多个候选化合物）做基线疾病表型轴与药效逆转评分、30 秒滑窗 PK/PD 动力学（带同时程 Vehicle 衰减校正）以及距离依赖功能连接 $C(d)$，并在汇报前完成出口统计学校验。」
+### Step 3: Open your AI chat client and describe your data path and study design
+Start a new chat and describe your `.h5` folder path and experimental protocol in natural language. The agent will run precheck and sorting, pause automatically at the interactive waveform curation page, and resume downstream statistical modeling and report generation once you send back the exported `manual_waveform_review.csv` path.
 
 ---
 
-## 五、离线纯命令行用法（可选，无需 AI）
+## 4. Representative Prompt Examples
 
-在已有锁定的 `PROJECT/derivatives/bundle_lock.json` 后，也可以直接运行内置高阶分析模板与出口校验器：
+### Example 1: Standard Pharmacology Study (End-to-End + Human Curation Gate)
+> "Use `$axonflow-agent` to run the full analysis on the MaxOne H5 recordings in `/data/pharma_cohort/`. The protocol is 20 min baseline, 20 min drug, and 20 min washout across Vehicle and Drug arms, with animal IDs encoded in filenames. Start with QC and drift precheck, run sorting, pause for my waveform review, and then run washin-washout and Vehicle DiD statistics."
+
+### Example 2: Diagnosing Longitudinal MUA Decline
+> "Use `$axonflow-agent` to inspect the long recordings in `/data/long_recording/` where MUA drops in the second half. Run precheck to determine whether the drop is driven by Z-axis tissue-coupling decay, noise threshold drift, or true physiological rundown, and recommend the appropriate downstream detrending strategy."
+
+### Example 3: Antagonist + Electrical / Optogenetic Pulses + High-K+ Viability Challenge
+> "Use `$axonflow-agent` to analyze the slice recordings in `/data/evoked_blocker/`: baseline, synaptic blocker pretreatment with 20 Hz pulse trains, and a terminal High-K+ viability challenge. Enable pre-filter pulse blanking to preserve 2–50 ms evoked responses and protect neurons entering depolarization block during High-K+."
+
+### Example 4: Personalized Multi-Cohort Modeling (Disease Axis / Sliding PK/PD / Spatial STTC)
+> "I have completed waveform curation and locked `/data/sni_screen/derivatives`. Use `$axonflow-agent` on this multi-arm cohort (Sham/SNI + Ketamine reference + candidate compounds) to compute the baseline disease-phenotype axis and drug-rescue scores, 30 s sliding-window PK/PD kinetics with time-matched Vehicle rundown correction, and distance-dependent functional coupling $C(d)$, then run exit validation before reporting."
+
+---
+
+## 5. Offline Standalone CLI Usage (Optional, No AI Client Required)
+
+Once a project has a locked `PROJECT/derivatives/bundle_lock.json`, you can execute all three built-in advanced playbooks and the scientific exit validator directly via `axonflow-agent` (or via scripts inside `$SKILL_DIR`):
 
 ```bash
+# Option 1: Unified CLI installed from PyPI
+axonflow-agent sliding-pkpd \
+  --derivatives PROJECT/derivatives \
+  --output-dir PROJECT/custom_analysis/pkpd \
+  --window-s 30 --step-s 30 --detrend-method auto
+
+axonflow-agent spatial-coupling \
+  --derivatives PROJECT/derivatives \
+  --output-dir PROJECT/custom_analysis/spatial_coupling
+
+axonflow-agent rescue-screen \
+  --derivatives PROJECT/derivatives \
+  --output-dir PROJECT/custom_analysis/rescue_screen
+
+axonflow-agent validate \
+  PROJECT/custom_analysis/pkpd \
+  --bundle PROJECT/derivatives
+```
+
+```bash
+# Option 2: Direct Zero-Fork scripts inside the installed Skill directory
 export SKILL_DIR=~/.agents/skills/axonflow-agent
 
-# 1) 多尺度滑窗 PK/PD 动力学（支持阶段锚定的同时程 Vehicle 校正）
 python "$SKILL_DIR/playbooks/sliding_window_pkpd.py" \
   --derivatives PROJECT/derivatives \
   --output-dir PROJECT/custom_analysis/pkpd \
   --window-s 30 --step-s 30 --detrend-method auto
 
-# 2) 平移/旋转不变的距离依赖 STTC 耦合衰减 C(d)
 python "$SKILL_DIR/playbooks/spatial_distance_coupling.py" \
   --derivatives PROJECT/derivatives \
   --output-dir PROJECT/custom_analysis/spatial_coupling
 
-# 3) 示例高阶模板：多组疾病表型轴 + 药物逆转评分（支持自定义健康/疾病组与阳性对照臂）
 python "$SKILL_DIR/playbooks/sni_ketamine_rescue_screen.py" \
   --derivatives PROJECT/derivatives \
   --output-dir PROJECT/custom_analysis/rescue_screen
 
-# 4) 强制出口统计学与溯源校验（任意自定义分析结果汇报前必跑）
 python "$SKILL_DIR/scripts/validate_custom_analysis.py" \
   PROJECT/custom_analysis/pkpd \
   --bundle PROJECT/derivatives
@@ -120,12 +144,14 @@ python "$SKILL_DIR/scripts/validate_custom_analysis.py" \
 
 ---
 
-## 六、仓库结构
+## 6. Repository Structure
 
-- [`SKILL.md`](SKILL.md) — AI 协作总控协议与 4 道科研安全门禁
-- [`agents/openai.yaml`](agents/openai.yaml) — Agent 平台发现元数据与默认触发词
-- [`references/`](references) — 7 份按需加载的专题技术参考（质控与漂移、刺激与高钾挑战、LFP 硬件门控、下游原语 API、药物逆转建模、表型特征、SUA 分类与论文出图）
-- [`playbooks/`](playbooks) — 3 套经完整回归测试验证的高阶下游分析模板
-- [`scripts/validate_custom_analysis.py`](scripts/validate_custom_analysis.py) — 自定义下游产出物的自动化统计学与溯源出口校验器
-- [`requirements.txt`](requirements.txt) — 通过 Git Tag（`@v2.0.6`）锁定共享核心 `axonflow`（可直接 `pip install -r requirements.txt` 安装）
-- [`tests/`](tests) — 端到端 Playbook、出口校验反例与跨仓一致性回归测试
+- [`pyproject.toml`](https://github.com/Gregliu9627/AxonFlow-Agent/blob/main/pyproject.toml) — PyPI package metadata (`axonflow-agent==2.0.7`, pinning `axonflow-mea==2.0.7`)
+- [`src/axonflow_agent/`](https://github.com/Gregliu9627/AxonFlow-Agent/tree/main/src/axonflow_agent) — Python package, CLI (`install-skill` / `doctor` / `validate` / Playbooks), Zero-Fork validator entry point, and bundled `skill_data/`
+- [`SKILL.md`](https://github.com/Gregliu9627/AxonFlow-Agent/blob/main/SKILL.md) — AI orchestration protocol and 4 mandatory scientific safety gates
+- [`agents/openai.yaml`](https://github.com/Gregliu9627/AxonFlow-Agent/blob/main/agents/openai.yaml) — Agent discovery metadata and default prompt
+- [`references/`](https://github.com/Gregliu9627/AxonFlow-Agent/tree/main/references) — 7 on-demand technical reference guides (QC & drift, stimulation & High-K+ challenges, LFP hardware gating, downstream primitive API, drug-rescue modeling, phenotype signatures, SUA taxonomy & publication figures)
+- [`playbooks/`](https://github.com/Gregliu9627/AxonFlow-Agent/tree/main/playbooks) — 3 regression-tested advanced downstream playbooks (Zero-Fork compatibility shims)
+- [`scripts/validate_custom_analysis.py`](https://github.com/Gregliu9627/AxonFlow-Agent/blob/main/scripts/validate_custom_analysis.py) — Automated statistical and provenance exit-contract validator
+- [`requirements.txt`](https://github.com/Gregliu9627/AxonFlow-Agent/blob/main/requirements.txt) — Pins `axonflow-mea==2.0.7` and `matplotlib>=3.8`
+- [`tests/`](https://github.com/Gregliu9627/AxonFlow-Agent/tree/main/tests) — End-to-end playbook, negative-control validator, packaging metadata, and cross-repo parity regression tests

@@ -6,6 +6,9 @@ import importlib
 import json
 import re
 import shutil
+import subprocess
+import sys
+import zipfile
 from pathlib import Path
 
 import maxone_mea
@@ -26,6 +29,9 @@ from maxone_mea.downstream import (
 from maxone_mea.paths import AUTOMATIC_METRICS_NAME, CURATED_METRICS_NAME, ProjectLayout
 from maxone_mea.provenance import write_run_manifest
 from maxone_mea.waveform_review import SOURCE_METRICS_HASH_COLUMN, metrics_file_sha256
+
+import axonflow_agent
+from axonflow_agent.cli import app as agent_cli_app
 from playbooks import (
     sliding_window_pkpd,
     sni_ketamine_rescue_screen,
@@ -144,14 +150,17 @@ def _write_curated_recording(
 # 1. Cross-Repo Version Pinning (`2.0.1`) & Deep Documentation Code-Block Audit (#16)
 # --------------------------------------------------------------------------- #
 def test_cross_repo_version_pin_and_deep_markdown_command_audit() -> None:
-    assert maxone_mea.__version__ == "2.0.6"
+    assert maxone_mea.__version__ == "2.0.7"
+    assert axonflow_agent.__version__ == "2.0.7"
     req_text = (SKILL_ROOT / "requirements.txt").read_text(encoding="utf-8")
-    assert f"axonflow @ git+https://github.com/Gregliu9627/AxonFlow.git@v{maxone_mea.__version__}" in req_text
+    assert f"axonflow-mea=={maxone_mea.__version__}" in req_text
+    assert "git+https://" not in req_text
 
     # Repo A must stay 100% free of AI/Skill artifacts
-    assert not (FLOW_ROOT / "SKILL.md").exists()
-    assert not (FLOW_ROOT / "agents").exists()
-    assert not (FLOW_ROOT / "playbooks").exists()
+    if FLOW_ROOT.is_dir():
+        assert not (FLOW_ROOT / "SKILL.md").exists()
+        assert not (FLOW_ROOT / "agents").exists()
+        assert not (FLOW_ROOT / "playbooks").exists()
 
     # Repo C must NOT fork upstream signal/sorting modules (ignoring hidden caches/venvs)
     def _non_hidden(paths):
@@ -183,7 +192,10 @@ def test_cross_repo_version_pin_and_deep_markdown_command_audit() -> None:
         "axonflow==2.0.3",
         "axonflow==2.0.4",
         "axonflow==2.0.5",
+        "axonflow==2.0.6",
+        "axonflow-mea==2.0.6",
         "@v2.0.5",
+        "@v2.0.6",
     )
     for md_path in md_files:
         content = md_path.read_text(encoding="utf-8")
@@ -1754,9 +1766,10 @@ def test_v205_validator_and_playbook_hardening(tmp_path: Path) -> None:
 def test_v205_final_release_validator_and_zero_sua_slice_resilience(tmp_path: Path) -> None:
     # 1) Cross-repo release packaging hygiene: LICENSE files exist and AxonFlow manual has zero SKILL_DIR refs
     assert (SKILL_ROOT / "LICENSE").is_file()
-    assert (FLOW_ROOT / "LICENSE").is_file()
-    for part_md in sorted((FLOW_ROOT / "docs" / "parts").glob("*.md")):
-        assert "SKILL_DIR" not in part_md.read_text(encoding="utf-8"), f"Legacy SKILL_DIR found in {part_md}"
+    if FLOW_ROOT.is_dir():
+        assert (FLOW_ROOT / "LICENSE").is_file()
+        for part_md in sorted((FLOW_ROOT / "docs" / "parts").glob("*.md")):
+            assert "SKILL_DIR" not in part_md.read_text(encoding="utf-8"), f"Legacy SKILL_DIR found in {part_md}"
 
     # 2) Multi-recording cohort containing 1 reviewed 0-SUA slice runs cleanly through ALL 3 playbooks & passes validator
     rng = np.random.default_rng(20261210)
@@ -2313,4 +2326,843 @@ def test_v206_agent_validator_and_playbook_hardening(tmp_path: Path) -> None:
     assert "u_dup" not in set(edges_p3["source"]) | set(edges_p3["target"])
     ok_p3, iss_p3 = validate_custom_analysis.validate_custom_analysis_dir(out_p3, deriv)
     assert ok_p3, f"Playbook 3 failed validator: {iss_p3}"
+
+
+def test_v207_pypi_packaging_cli_and_playbook_scientific_hardening(tmp_path: Path) -> None:
+    """Verify v2.0.7 PyPI wheel hygiene, axonflow-agent CLI, and Playbook 1/2/3 upgrades."""
+    from typer.testing import CliRunner
+
+    runner = CliRunner()
+
+    # 1) CLI --version and install-skill byte-parity with repo-root skill files
+    ver_res = runner.invoke(agent_cli_app, ["--version"])
+    assert ver_res.exit_code == 0
+    assert "axonflow-agent 2.0.7" in ver_res.stdout
+
+    installed_dir = tmp_path / "installed_skill"
+    inst_res = runner.invoke(agent_cli_app, ["install-skill", "--dest", str(installed_dir)])
+    assert inst_res.exit_code == 0, inst_res.stdout
+    assert (installed_dir / "SKILL.md").read_text(encoding="utf-8") == (SKILL_ROOT / "SKILL.md").read_text(encoding="utf-8")
+    assert (installed_dir / "agents" / "openai.yaml").read_text(encoding="utf-8") == (
+        SKILL_ROOT / "agents" / "openai.yaml"
+    ).read_text(encoding="utf-8")
+    for ref_md in sorted((SKILL_ROOT / "references").glob("*.md")):
+        assert (installed_dir / "references" / ref_md.name).read_text(encoding="utf-8") == ref_md.read_text(encoding="utf-8")
+    for pb_name in ("sni_ketamine_rescue_screen.py", "sliding_window_pkpd.py", "spatial_distance_coupling.py"):
+        assert (installed_dir / "playbooks" / pb_name).is_file()
+    assert (installed_dir / "scripts" / "validate_custom_analysis.py").is_file()
+
+    # 2) PEP 517 wheel build hygiene: top_level.txt == {"axonflow_agent"}, PyPI dependency pin, no PNG/PDF bloat
+    wheel_dir = tmp_path / "wheelhouse"
+    wheel_dir.mkdir()
+    proc = subprocess.run(
+        [sys.executable, "-m", "pip", "wheel", "--no-deps", "--no-build-isolation", "-w", str(wheel_dir), str(SKILL_ROOT)],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, f"pip wheel failed:\n{proc.stdout}\n{proc.stderr}"
+    wheels = sorted(wheel_dir.glob("axonflow_agent-2.0.7-*.whl"))
+    assert len(wheels) == 1, f"Expected 1 axonflow_agent wheel, found {wheels}"
+    with zipfile.ZipFile(wheels[0], "r") as zf:
+        names = set(zf.namelist())
+        top_level_files = [n for n in names if n.endswith(".dist-info/top_level.txt")]
+        meta_files = [n for n in names if n.endswith(".dist-info/METADATA")]
+        assert top_level_files and meta_files
+        top_levels = {line.strip() for line in zf.read(top_level_files[0]).decode("utf-8").splitlines() if line.strip()}
+        assert top_levels == {"axonflow_agent"}
+        metadata_text = zf.read(meta_files[0]).decode("utf-8")
+        assert "Requires-Dist: axonflow-mea==2.0.7" in metadata_text
+        assert "git+https://" not in metadata_text
+        assert "axonflow_agent/py.typed" in names
+        assert "axonflow_agent/skill_data/SKILL.md" in names
+        assert not any(n.endswith(("workflow_overview.png", "workflow_overview.pdf")) for n in names)
+
+    # 3) Playbook 1: fold-local group-specific baseline imputation in SNI-heavy cohort + assay-normalized ranking sort
+    rng = np.random.default_rng(20260707)
+    deriv_p1 = tmp_path / "deriv_p1_v207"
+    (deriv_p1 / "metadata").mkdir(parents=True)
+    rec_1, ev_1 = [], []
+    # 3 Sham (1 sparse 1-SUA slice with NaN mean_sttc) vs 9 SNI (3 Vehicle, 3 Ketamine, 3 CmpdGood)
+    specs_1 = [
+        ("sh_1", "Sham", "Vehicle", False),
+        ("sh_2", "Sham", "Vehicle", False),
+        ("sh_3_sparse", "Sham", "Vehicle", True),
+        ("sv_1", "SNI", "Vehicle", False),
+        ("sv_2", "SNI", "Vehicle", False),
+        ("sv_3", "SNI", "Vehicle", False),
+        ("sk_1", "SNI", "Ketamine", False),
+        ("sk_2", "SNI", "Ketamine", False),
+        ("sk_3", "SNI", "Ketamine", False),
+        ("sc_1", "SNI", "CmpdGood", False),
+        ("sc_2", "SNI", "CmpdGood", False),
+        ("sc_3", "SNI", "CmpdGood", False),
+    ]
+    for rid, grp, arm, sparse_1u in specs_1:
+        rec_1.append({"recording_id": rid, "recording_path": f"/arch/{rid}.h5", "experimental_unit_id": rid, "subject_id": rid, "group": grp, "treatment_arm": arm})
+        ev_1.extend(
+            [
+                {"recording_id": rid, "event_id": "e1", "phase": "baseline", "condition": "ACSF", "role": "baseline", "start_s": 0.0, "stop_s": 60.0},
+                {"recording_id": rid, "event_id": "e2", "phase": "drug_post", "condition": arm, "role": "drug", "start_s": 60.0, "stop_s": 120.0},
+            ]
+        )
+        b_hz = 2.0 if grp == "Sham" else 8.0
+        p_hz = 2.0 if grp == "Sham" else (2.2 if arm in {"Ketamine", "CmpdGood"} else 7.8)
+        coords_r = [("u1", 0.0, 0.0)] if sparse_1u else [("u1", 0.0, 0.0), ("u2", 50.0, 0.0), ("u3", 120.0, 0.0)]
+        # Make SNI baseline highly synchronous and Sham baseline asynchronous so Sham vs SNI mean_sttc differs strongly
+        if grp == "SNI":
+            drv = _poisson_spikes(rng, 0.0, 60.0, b_hz)
+            drv_p = _poisson_spikes(rng, 60.0, 120.0, p_hz)
+            tr = {
+                uid: np.sort(
+                    np.concatenate(
+                        [
+                            drv + rng.normal(0.0, 0.002, size=len(drv)),
+                            drv_p + rng.normal(0.0, 0.002, size=len(drv_p)) if arm == "Vehicle" else _poisson_spikes(rng, 60.0, 120.0, p_hz),
+                        ]
+                    )
+                )
+                for uid, _, _ in coords_r
+            }
+            tr = {uid: t[(t >= 0.0) & (t < 120.0)] for uid, t in tr.items()}
+        else:
+            tr = {
+                uid: np.sort(np.concatenate([_poisson_spikes(rng, 0.0, 60.0, b_hz), _poisson_spikes(rng, 60.0, 120.0, p_hz)]))
+                for uid, _, _ in coords_r
+            }
+        _write_curated_recording(deriv_p1, rid, coords_r, tr, duration_s=120.0)
+    pd.DataFrame(rec_1).to_csv(deriv_p1 / "metadata" / "recordings.csv", index=False)
+    pd.DataFrame(ev_1).to_csv(deriv_p1 / "metadata" / "events.csv", index=False)
+    freeze_canonical_bundle(deriv_p1, sorter="kilosort4")
+
+    out_p1 = tmp_path / "out_p1_v207"
+    sni_ketamine_rescue_screen.run_sni_ketamine_rescue_screen(deriv_p1, out_p1, minimum_n_for_test=4)
+    audit_1 = json.loads((out_p1 / "disease_rescue_model_audit.json").read_text(encoding="utf-8"))
+    assert audit_1["baseline_imputation_scope"] == "fold_local_class_balanced_blind_midpoint"
+    assert audit_1["baseline_imputed_cells_by_feature"].get("mean_sttc", 0) == 1
+    val_cli = runner.invoke(agent_cli_app, ["validate", str(out_p1), "--bundle", str(deriv_p1)])
+    assert val_cli.exit_code == 0, val_cli.stdout
+    rank_1 = pd.read_parquet(out_p1 / "compound_rescue_ranking.parquet")
+    sni_norm_scores = rank_1.loc[rank_1["group"] == "SNI", "median_rescue_score_assay_normalized"].to_numpy(float)
+    assert np.all(np.diff(sni_norm_scores) <= 1e-12)
+
+    # 4) Playbook 2: overlapping sliding windows do not inflate epoch valid_duration_s / n_spikes + rapid kinetics interpolation
+    deriv_p2 = tmp_path / "deriv_p2_v207"
+    (deriv_p2 / "metadata").mkdir(parents=True)
+    rec_2, ev_2 = [], []
+    for idx in range(1, 5):
+        rid = f"pk_{idx}"
+        rec_2.append({"recording_id": rid, "recording_path": f"/arch/{rid}.h5", "experimental_unit_id": rid, "subject_id": rid, "group": "WT"})
+        ev_2.extend(
+            [
+                {"recording_id": rid, "event_id": "e1", "phase": "baseline", "condition": "ACSF", "role": "baseline", "start_s": 0.0, "stop_s": 90.0},
+                {"recording_id": rid, "event_id": "e2", "phase": "drug", "condition": "DRG", "role": "drug", "start_s": 90.0, "stop_s": 180.0},
+                {"recording_id": rid, "event_id": "e3", "phase": "washout", "condition": "ACSF", "role": "washout", "start_s": 180.0, "stop_s": 270.0},
+            ]
+        )
+        sp = np.concatenate([_deterministic_spikes(0.0, 90.0, 4.0), _deterministic_spikes(90.0, 180.0, 1.0), _deterministic_spikes(180.0, 270.0, 4.0)])
+        _write_curated_recording(deriv_p2, rid, [("u1", 0.0, 0.0), ("u2", 50.0, 0.0)], {"u1": sp, "u2": sp}, duration_s=270.0)
+    pd.DataFrame(rec_2).to_csv(deriv_p2 / "metadata" / "recordings.csv", index=False)
+    pd.DataFrame(ev_2).to_csv(deriv_p2 / "metadata" / "events.csv", index=False)
+    freeze_canonical_bundle(deriv_p2, sorter="kilosort4")
+
+    out_p2 = tmp_path / "out_p2_v207"
+    sliding_window_pkpd.run_sliding_window_pkpd(deriv_p2, out_p2, window_s=30.0, step_s=10.0, detrend_method="none", minimum_n_for_test=4)
+    epochs_p2 = pd.read_parquet(out_p2 / "subject_epoch_summary.parquet")
+    base_ep = epochs_p2.loc[epochs_p2["analysis_label"] == "baseline"]
+    assert (base_ep["valid_duration_s"] <= 90.0 + 1e-6).all()
+    assert (base_ep["n_spikes"] <= 360.0 + 1e-6).all()
+
+    t_rapid = np.array([15.0, 45.0, 75.0, 105.0])
+    y_rapid = -2.0 * (1.0 - np.exp(-t_rapid / 5.0))
+    tau_rapid = sliding_window_pkpd._fit_mono_exponential_tau(t_rapid, y_rapid)
+    assert np.isfinite(tau_rapid) and tau_rapid == pytest.approx(5.0, rel=0.20)
+
+    rapid_df = pd.DataFrame(
+        [
+            {"pkpd_epoch": "baseline", "start_s": 0.0, "stop_s": 30.0, "center_s": 15.0, "valid_duration_s": 30.0, "firing_rate_hz": 4.0, "firing_rate_hz_baseline": 4.0, "firing_rate_hz_log2fc_vs_baseline": 0.0},
+            {"pkpd_epoch": "drug", "start_s": 30.0, "stop_s": 60.0, "center_s": 45.0, "valid_duration_s": 30.0, "firing_rate_hz": 1.0, "firing_rate_hz_baseline": 4.0, "firing_rate_hz_log2fc_vs_baseline": -2.0},
+            {"pkpd_epoch": "drug", "start_s": 60.0, "stop_s": 90.0, "center_s": 75.0, "valid_duration_s": 30.0, "firing_rate_hz": 1.0, "firing_rate_hz_baseline": 4.0, "firing_rate_hz_log2fc_vs_baseline": -2.0},
+        ]
+    )
+    kin_rapid = sliding_window_pkpd._summarize_entity_kinetics(rapid_df, effect_col="firing_rate_hz_log2fc_vs_baseline")
+    assert kin_rapid["t50_onset_s"] == pytest.approx(7.5, abs=0.5)
+
+    # 5) Playbook 3: active_to_array_rg_ratio and survivorship-free common_pair_*_mean_sttc
+    deriv_p3 = tmp_path / "deriv_p3_v207"
+    (deriv_p3 / "metadata").mkdir(parents=True)
+    rec_3, ev_3 = [], []
+    coords_3 = [
+        ("u_loc1", 0.0, 0.0),
+        ("u_loc2", 80.0, 0.0),
+        ("u_long_surv", 700.0, 0.0),
+        ("u_long_drop", 800.0, 100.0),
+    ]
+    for idx in range(1, 5):
+        rid = f"sp_{idx}"
+        rec_3.append({"recording_id": rid, "recording_path": f"/arch/{rid}.h5", "experimental_unit_id": rid, "subject_id": rid, "group": "WT"})
+        ev_3.extend(
+            [
+                {"recording_id": rid, "event_id": "e1", "phase": "baseline", "condition": "ACSF", "role": "baseline", "start_s": 0.0, "stop_s": 90.0},
+                {"recording_id": rid, "event_id": "e2", "phase": "drug", "condition": "DRG", "role": "drug", "start_s": 90.0, "stop_s": 180.0},
+            ]
+        )
+        base_sync = _poisson_spikes(rng, 0.0, 90.0, 4.0)
+        drug_sync = _poisson_spikes(rng, 90.0, 180.0, 4.0)
+        both_sync = np.sort(np.concatenate([base_sync, drug_sync]))
+        tr_3 = {
+            "u_loc1": both_sync,
+            "u_loc2": np.clip(both_sync + 0.002, 0.0, 179.99),
+            "u_long_surv": np.clip(both_sync + 0.003, 0.0, 179.99),
+            # Fires asynchronously in baseline, silenced in drug -> excluded from common_pair_*!
+            "u_long_drop": _poisson_spikes(rng, 0.0, 90.0, 4.0),
+        }
+        _write_curated_recording(deriv_p3, rid, coords_3, tr_3, duration_s=180.0)
+    pd.DataFrame(rec_3).to_csv(deriv_p3 / "metadata" / "recordings.csv", index=False)
+    pd.DataFrame(ev_3).to_csv(deriv_p3 / "metadata" / "events.csv", index=False)
+    freeze_canonical_bundle(deriv_p3, sorter="kilosort4")
+
+    out_p3 = tmp_path / "out_p3_v207"
+    spatial_distance_coupling.run_spatial_distance_coupling(deriv_p3, out_p3, minimum_n_for_test=4)
+    ok_3, iss_3 = validate_custom_analysis.validate_custom_analysis_dir(out_p3, deriv_p3)
+    assert ok_3, f"Playbook 3 v2.0.7 failed validator: {iss_3}"
+    rec_sp3 = pd.read_parquet(out_p3 / "recording_spatial_coupling_summary.parquet")
+    assert {"routed_array_radius_gyration_um", "active_to_array_rg_ratio", "n_common_estimable_pairs", "common_pair_short_local_mean_sttc", "common_pair_long_range_mean_sttc"} <= set(rec_sp3.columns)
+    assert (rec_sp3["n_common_estimable_pairs"] == 3).all()  # only pairs among (u_loc1, u_loc2, u_long_surv)
+    assert rec_sp3["active_to_array_rg_ratio"].notna().all()
+    # Surviving long-range pair stays highly synchronous across BOTH baseline and drug (zero survivorship drift!)
+    assert (rec_sp3["common_pair_long_range_mean_sttc"] > 0.85).all()
+    contrasts_sp3 = pd.read_parquet(out_p3 / "subject_spatial_coupling_contrasts.parquet")
+    assert {"common_pair_short_local_mean_sttc", "common_pair_long_range_mean_sttc", "active_to_array_rg_ratio"} <= set(
+        contrasts_sp3["endpoint"].astype(str)
+    )
+
+
+def test_round1_audit_agent_cli_security_and_playbook_contracts(tmp_path: Path) -> None:
+    """Round 1 regression tests: install_skill symlink defense, doctor/list-playbooks CLI, and playbook scientific contracts."""
+    from typer.testing import CliRunner
+
+    runner = CliRunner()
+
+    # 1) CLI doctor --json and list-playbooks --json
+    doc_res = runner.invoke(agent_cli_app, ["doctor", "--json"])
+    assert doc_res.exit_code == 0, doc_res.stdout
+    doc_payload = json.loads(doc_res.stdout)
+    assert doc_payload["healthy"] is True
+    assert doc_payload["versions_aligned"] is True
+    assert doc_payload["axonflow_agent_version"] == "2.0.7"
+    assert doc_payload["axonflow_mea_version"] == "2.0.7"
+
+    pb_res = runner.invoke(agent_cli_app, ["list-playbooks", "--json"])
+    assert pb_res.exit_code == 0, pb_res.stdout
+    pb_payload = json.loads(pb_res.stdout)
+    assert len(pb_payload["playbooks"]) == 3
+
+    # 2) install_skill symlink defense (symlink dest, symlink intermediate parent, interior symlink) + standalone playbook overlay
+    real_target = tmp_path / "real_target"
+    real_target.mkdir()
+    sym_dest = tmp_path / "sym_dest"
+    sym_dest.symlink_to(real_target)
+    with pytest.raises(ValueError, match="symlink"):
+        axonflow_agent.install_skill(dest=sym_dest)
+
+    sym_parent = tmp_path / "sym_parent"
+    sym_parent.symlink_to(real_target)
+    with pytest.raises(ValueError, match="symlink"):
+        axonflow_agent.install_skill(dest=sym_parent / "nested_skill")
+
+    existing_dir = tmp_path / "existing_with_interior_symlink"
+    existing_dir.mkdir()
+    (existing_dir / "escape").symlink_to(real_target)
+    with pytest.raises(ValueError, match="symlink"):
+        axonflow_agent.install_skill(dest=existing_dir, force=True)
+
+    clean_install = tmp_path / "clean_skill_install"
+    installed = axonflow_agent.install_skill(dest=clean_install)
+    # Standalone playbook overlay replaces 40-line shim with full self-contained playbook (>10 KB)
+    pb1_installed = installed / "playbooks" / "sni_ketamine_rescue_screen.py"
+    assert pb1_installed.stat().st_size > 10_000
+    assert "def run_sni_ketamine_rescue_screen" in pb1_installed.read_text(encoding="utf-8")
+
+    # 3) Playbook 1: washout/viability stage separation takes priority over unselected_phase
+    assert (
+        sni_ketamine_rescue_screen._canonical_stage_label(
+            pd.Series({"recording_id": "r1", "event_id": "e3", "phase": "washout_post", "role": "washout"}),
+            set(),
+            None,
+            "drug_10uM",
+        )
+        == "washout"
+    )
+    assert (
+        sni_ketamine_rescue_screen._canonical_stage_label(
+            pd.Series({"recording_id": "r1", "event_id": "e4", "phase": "high_k_viability", "role": "viability_positive_control"}),
+            set(),
+            None,
+            "drug_10uM",
+        )
+        == "viability"
+    )
+
+    # 4) Playbook 2: masked-transition left-censoring and flat-plateau guard emit NaN t50/tau
+    left_censored_df = pd.DataFrame(
+        [
+            {"pkpd_epoch": "baseline", "start_s": 0.0, "stop_s": 30.0, "center_s": 15.0, "valid_duration_s": 30.0, "firing_rate_hz": 4.0, "firing_rate_hz_baseline": 4.0, "firing_rate_hz_log2fc_vs_baseline": 0.0},
+            # Drug starts at 30 s, [30, 60) was masked (non-estimable NaN row preserved by Playbook 2) -> first finite window starts at 60 s!
+            {"pkpd_epoch": "drug", "start_s": 30.0, "stop_s": 60.0, "center_s": 45.0, "valid_duration_s": 0.0, "firing_rate_hz": np.nan, "firing_rate_hz_baseline": 4.0, "firing_rate_hz_log2fc_vs_baseline": np.nan},
+            {"pkpd_epoch": "drug", "start_s": 60.0, "stop_s": 90.0, "center_s": 75.0, "valid_duration_s": 30.0, "firing_rate_hz": 1.0, "firing_rate_hz_baseline": 4.0, "firing_rate_hz_log2fc_vs_baseline": -2.0},
+            {"pkpd_epoch": "drug", "start_s": 90.0, "stop_s": 120.0, "center_s": 105.0, "valid_duration_s": 30.0, "firing_rate_hz": 1.0, "firing_rate_hz_baseline": 4.0, "firing_rate_hz_log2fc_vs_baseline": -2.0},
+        ]
+    )
+    kin_lc = sliding_window_pkpd._summarize_entity_kinetics(
+        left_censored_df, effect_col="firing_rate_hz_log2fc_vs_baseline"
+    )
+    assert np.isnan(kin_lc["t50_onset_s"])
+    assert np.isnan(kin_lc["tau_exp_onset_s"])
+    # Flat-plateau drug trajectory with 0 variance across observed drug bins must also yield NaN tau
+    assert np.isnan(
+        sliding_window_pkpd._fit_mono_exponential_tau(
+            np.array([15.0, 45.0, 75.0]), np.array([-2.0, -2.0, -2.0]), y_pre=0.0, first_window_start_rel_s=0.0
+        )
+    )
+
+
+def test_round2_audit_playbook_security_kinetics_and_pairing_contracts(tmp_path: Path) -> None:
+    """Round 2 regression tests: safe output dirs, catalog filenames, paired rescue ranking, flat-plateau r2_obs guard, washout tautology withholding, and spatial geometry/challenge guards."""
+    from typer.testing import CliRunner
+
+    from axonflow_agent.playbooks import sliding_window_pkpd as pb2_mod
+    from axonflow_agent.playbooks import sni_ketamine_rescue_screen as pb1_mod
+    from axonflow_agent.playbooks import spatial_distance_coupling as pb3_mod
+
+    runner = CliRunner()
+
+    # 1) Playbook catalog filenames match actual outputs
+    pb_res = runner.invoke(agent_cli_app, ["list-playbooks", "--json"])
+    assert pb_res.exit_code == 0, pb_res.stdout
+    catalog = {item["cli_command"]: set(item["primary_outputs"]) for item in json.loads(pb_res.stdout)["playbooks"]}
+    assert "vehicle_did_contrasts.parquet" in catalog["axonflow-agent rescue-screen"]
+    assert {
+        "unit_sliding_pkpd_timecourse.parquet",
+        "subject_pkpd_kinetics.parquet",
+        "subject_pkpd_contrasts.parquet",
+    } <= catalog["axonflow-agent sliding-pkpd"]
+
+    # 2) _validate_safe_output_dir rejects symlinks, derivatives root, and canonical subtrees while permitting custom_analysis
+    deriv_dir = tmp_path / "proj" / "derivatives"
+    (deriv_dir / "recordings").mkdir(parents=True)
+    for bad_out in (deriv_dir, deriv_dir / "recordings", deriv_dir / "metadata", deriv_dir / "group", tmp_path):
+        with pytest.raises(ValueError, match="unsafe directory"):
+            pb1_mod._validate_safe_output_dir(bad_out, deriv_dir)
+    sym_out = tmp_path / "sym_out"
+    sym_out.symlink_to(tmp_path / "proj")
+    with pytest.raises(ValueError, match="symlink"):
+        pb2_mod._validate_safe_output_dir(sym_out, deriv_dir)
+    safe_out = pb3_mod._validate_safe_output_dir(deriv_dir / "custom_analysis" / "out", deriv_dir)
+    assert safe_out == (deriv_dir / "custom_analysis" / "out").resolve()
+    # install_skill rejects CWD/home ancestors
+    with pytest.raises(ValueError, match="unsafe destination"):
+        axonflow_agent.install_skill(dest=Path.home().parent)
+
+    # 3) Playbook 2: noisy flat step plateau rejected by r2_obs < 0.25 while true rapid exponential still fits
+    t_step = np.array([15.0, 45.0, 75.0, 105.0, 135.0])
+    y_noisy_step = np.array([-2.02, -1.96, -2.04, -1.98, -2.00])
+    assert np.isnan(
+        pb2_mod._fit_mono_exponential_tau(t_step, y_noisy_step, y_pre=0.0, first_window_start_rel_s=0.0)
+    )
+    t_rapid = np.array([15.0, 45.0, 75.0, 105.0])
+    y_rapid = -2.0 * (1.0 - np.exp(-t_rapid / 5.0))
+    tau_rapid = pb2_mod._fit_mono_exponential_tau(t_rapid, y_rapid)
+    assert np.isfinite(tau_rapid) and tau_rapid == pytest.approx(5.0, rel=0.20)
+
+    # 4) Playbook 2: baseline_washout_linear withholds tautological (baseline, washout) on detrended endpoint + restores bool dtypes
+    deriv_pk = tmp_path / "deriv_pk_r2"
+    (deriv_pk / "metadata").mkdir(parents=True)
+    rec_pk, ev_pk = [], []
+    for idx in range(1, 5):
+        rid = f"pk_r2_{idx}"
+        rec_pk.append({"recording_id": rid, "recording_path": f"/arch/{rid}.h5", "experimental_unit_id": rid, "subject_id": rid, "group": "WT"})
+        ev_pk.extend(
+            [
+                {"recording_id": rid, "event_id": "e1", "phase": "baseline", "condition": "ACSF", "role": "baseline", "start_s": 0.0, "stop_s": 90.0},
+                {"recording_id": rid, "event_id": "e2", "phase": "drug", "condition": "DRG", "role": "drug", "start_s": 90.0, "stop_s": 180.0},
+                {"recording_id": rid, "event_id": "e3", "phase": "washout", "condition": "ACSF", "role": "washout", "start_s": 180.0, "stop_s": 270.0},
+            ]
+        )
+        sp = np.concatenate([_deterministic_spikes(0.0, 90.0, 4.0), _deterministic_spikes(90.0, 180.0, 1.5), _deterministic_spikes(180.0, 270.0, 3.0)])
+        _write_curated_recording(deriv_pk, rid, [("u1", 0.0, 0.0), ("u2", 50.0, 0.0)], {"u1": sp, "u2": sp}, duration_s=270.0)
+    pd.DataFrame(rec_pk).to_csv(deriv_pk / "metadata" / "recordings.csv", index=False)
+    pd.DataFrame(ev_pk).to_csv(deriv_pk / "metadata" / "events.csv", index=False)
+    freeze_canonical_bundle(deriv_pk, sorter="kilosort4")
+
+    out_pk = tmp_path / "out_pk_r2"
+    sliding_window_pkpd.run_sliding_window_pkpd(
+        deriv_pk,
+        out_pk,
+        window_s=30.0,
+        step_s=15.0,
+        detrend_method="baseline_washout_linear",
+        minimum_n_for_test=4,
+    )
+    unit_pk = pd.read_parquet(out_pk / "unit_sliding_pkpd_timecourse.parquet")
+    assert pd.api.types.is_bool_dtype(unit_pk["estimable"])
+    assert pd.api.types.is_bool_dtype(unit_pk["is_partial_window"])
+    ctr_pk = pd.read_parquet(out_pk / "subject_pkpd_contrasts.parquet")
+    taut_rows = ctr_pk.loc[
+        (ctr_pk["endpoint"] == "firing_rate_hz_detrended_log2fc")
+        & (ctr_pk["reference"] == "baseline")
+        & (ctr_pk["comparison"] == "washout")
+    ]
+    assert not taut_rows.empty
+    assert taut_rows["p_value"].isna().all()
+    assert (taut_rows["test_status"] == "withheld_washout_anchor_tautology").all()
+
+    # 5) Playbook 1: paired within-subject split-slice rescue ranking uses paired Wilcoxon + emits subject & trajectory counts
+    deriv_pb1 = tmp_path / "deriv_pb1_r2"
+    (deriv_pb1 / "metadata").mkdir(parents=True)
+    rec_1, ev_1 = [], []
+    for i in range(1, 5):
+        # Sham baseline subjects (4)
+        rid_s = f"sham_{i}"
+        rec_1.append({"recording_id": rid_s, "recording_path": f"/arch/{rid_s}.h5", "experimental_unit_id": rid_s, "subject_id": rid_s, "group": "Sham", "treatment_arm": "Vehicle"})
+        ev_1.extend(
+            [
+                {"recording_id": rid_s, "event_id": "e1", "phase": "baseline", "condition": "ACSF", "role": "baseline", "start_s": 0.0, "stop_s": 60.0},
+                {"recording_id": rid_s, "event_id": "e2", "phase": "drug_veh", "condition": "Veh", "role": "drug", "start_s": 60.0, "stop_s": 120.0},
+            ]
+        )
+        sp_s = _deterministic_spikes(0.0, 120.0, 2.0)
+        _write_curated_recording(deriv_pb1, rid_s, [("u1", 0.0, 0.0), ("u2", 50.0, 0.0)], {"u1": sp_s, "u2": sp_s}, duration_s=120.0)
+        # SNI paired split-slice subjects (each animal sni_i has BOTH Vehicle and Ketamine slices!)
+        for arm, post_hz in (("Vehicle", 8.0), ("Ketamine", 2.2)):
+            rid = f"sni_{i}_{arm}"
+            rec_1.append({"recording_id": rid, "recording_path": f"/arch/{rid}.h5", "experimental_unit_id": rid, "subject_id": f"sni_subj_{i}", "group": "SNI", "treatment_arm": arm})
+            ev_1.extend(
+                [
+                    {"recording_id": rid, "event_id": "e1", "phase": "baseline", "condition": "ACSF", "role": "baseline", "start_s": 0.0, "stop_s": 60.0},
+                    {"recording_id": rid, "event_id": "e2", "phase": f"drug_{arm}", "condition": arm, "role": "drug", "start_s": 60.0, "stop_s": 120.0},
+                ]
+            )
+            sp_d = np.concatenate([_deterministic_spikes(0.0, 60.0, 8.0), _deterministic_spikes(60.0, 120.0, post_hz)])
+            _write_curated_recording(deriv_pb1, rid, [("u1", 0.0, 0.0), ("u2", 50.0, 0.0)], {"u1": sp_d, "u2": sp_d}, duration_s=120.0)
+    pd.DataFrame(rec_1).to_csv(deriv_pb1 / "metadata" / "recordings.csv", index=False)
+    pd.DataFrame(ev_1).to_csv(deriv_pb1 / "metadata" / "events.csv", index=False)
+    freeze_canonical_bundle(deriv_pb1, sorter="kilosort4")
+
+    out_pb1 = tmp_path / "out_pb1_r2"
+    res_pb1 = sni_ketamine_rescue_screen.run_sni_ketamine_rescue_screen(deriv_pb1, out_pb1, minimum_n_for_test=4)
+    assert res_pb1["n_scored_subjects"] == 8
+    assert res_pb1["n_scored_trajectories"] == 12
+    rank_pb1 = pd.read_parquet(out_pb1 / "compound_rescue_ranking.parquet")
+    ket_row = rank_pb1.loc[(rank_pb1["group"] == "SNI") & (rank_pb1["treatment_arm"] == "Ketamine")].iloc[0]
+    assert int(ket_row["n_paired_subjects"]) == 4
+    assert int(ket_row["n_vehicle_subjects"]) == 4
+    assert ket_row["vs_vehicle_test_status"] == "tested_paired_wilcoxon_vs_vehicle"
+    assert "```text" in (out_pb1 / "report.md").read_text(encoding="utf-8")
+
+    # 6) Playbook 3: channel_id "42.0" normalization + unknown_geometry excluded from pair count + challenge_depolarizing excluded from common pairs
+    deriv_pb3 = tmp_path / "deriv_pb3_r2"
+    (deriv_pb3 / "metadata").mkdir(parents=True)
+    pd.DataFrame([{"recording_id": "sp_r2", "recording_path": "/arch/sp_r2.h5", "experimental_unit_id": "sp_r2", "subject_id": "sp_r2", "group": "WT"}]).to_csv(
+        deriv_pb3 / "metadata" / "recordings.csv", index=False
+    )
+    pd.DataFrame(
+        [
+            {"recording_id": "sp_r2", "event_id": "e1", "phase": "baseline", "condition": "ACSF", "role": "baseline", "start_s": 0.0, "stop_s": 60.0},
+            {"recording_id": "sp_r2", "event_id": "e2", "phase": "kcl_challenge", "condition": "HighK", "role": "challenge_depolarizing", "start_s": 60.0, "stop_s": 120.0},
+        ]
+    ).to_csv(deriv_pb3 / "metadata" / "events.csv", index=False)
+    sp_sync = _deterministic_spikes(0.0, 60.0, 4.0)
+    _write_curated_recording(
+        deriv_pb3,
+        "sp_r2",
+        [("u1", 0.0, 0.0), ("u2", 80.0, 0.0), ("u3", np.nan, np.nan)],
+        {"u1": sp_sync, "u2": np.clip(sp_sync + 0.002, 0.0, 59.9), "u3": np.clip(sp_sync + 0.003, 0.0, 59.9)},
+        duration_s=120.0,
+    )
+    # Give u1 channel_id "42.0" and channel_qc_effective "42" with NaN unit coords to test normalize_id_series fallback
+    sua_r2 = deriv_pb3 / "recordings" / "sp_r2" / "spikes" / "kilosort4" / "sua"
+    art_r2 = deriv_pb3 / "recordings" / "sp_r2" / "artifacts"
+    qc_tbl = pd.read_parquet(art_r2 / "channel_qc_effective.parquet")
+    qc_tbl.loc[0, "channel_id"] = "42"
+    qc_tbl.to_parquet(art_r2 / "channel_qc_effective.parquet", index=False)
+    qm_cur = pd.read_parquet(sua_r2 / "unit_quality_metrics_manual_curated.parquet")
+    qm_cur["extremum_channel_id"] = ["42.0", "1", "999"]
+    qm_cur.loc[0, ["x_um", "y_um"]] = np.nan
+    qm_cur.to_parquet(sua_r2 / "unit_quality_metrics_manual_curated.parquet", index=False)
+    freeze_canonical_bundle(deriv_pb3, sorter="kilosort4")
+
+    out_pb3 = tmp_path / "out_pb3_r2"
+    spatial_distance_coupling.run_spatial_distance_coupling(deriv_pb3, out_pb3, minimum_n_for_test=4)
+    rec_sp = pd.read_parquet(out_pb3 / "recording_spatial_coupling_summary.parquet")
+    base_sp = rec_sp.loc[rec_sp["event_id"] == "e1"].iloc[0]
+    # Only (u1, u2) has known geometry (u1 resolved via "42.0"->"42"; u3 has unknown_geometry and is excluded!)
+    assert int(base_sp["n_estimable_pairs"]) == 1
+    # High-K challenge_depolarizing (where u1/u2 are silent) does NOT drop (u1, u2) from common_pair_keys!
+    assert int(base_sp["n_common_estimable_pairs"]) == 1
+
+
+def test_round3_audit_playbook_contracts_overlap_bias_custom_arm_and_spatial_bounds(tmp_path: Path) -> None:
+    """Round 3 regressions: TMPDIR safety, Playbook 1 custom --arm-column validator parity & zero-centered partially-paired ranking, Playbook 2 overlap baseline normalization & per-channel estimable isolation, and Playbook 3 sttc_dt_s & high-asymptote lambda bounds."""
+    import tempfile
+
+    from maxone_mea.downstream import validate_custom_analysis_dir
+
+    from axonflow_agent.playbooks import sliding_window_pkpd as pb2_mod
+    from axonflow_agent.playbooks import sni_ketamine_rescue_screen as pb1_mod
+    from axonflow_agent.playbooks import spatial_distance_coupling as pb3_mod
+
+    # 1) TMPDIR blocked by install_skill and all 3 playbooks' _validate_safe_output_dir
+    tmp_root = Path(tempfile.gettempdir())
+    deriv_dummy = tmp_path / "proj" / "derivatives"
+    deriv_dummy.mkdir(parents=True)
+    with pytest.raises(ValueError, match="unsafe destination"):
+        axonflow_agent.install_skill(dest=tmp_root)
+    for mod in (pb1_mod, pb2_mod, pb3_mod):
+        with pytest.raises(ValueError, match="unsafe directory"):
+            mod._validate_safe_output_dir(tmp_root, deriv_dummy)
+
+    # 2) Playbook 1: custom --arm-column on split-slice cohort passes validate_custom_analysis_dir
+    deriv_carm = tmp_path / "deriv_pb1_r3"
+    (deriv_carm / "metadata").mkdir(parents=True)
+    rec_rows, ev_rows = [], []
+    for i in range(1, 5):
+        rid_s = f"sham_{i}"
+        rec_rows.append({"recording_id": rid_s, "recording_path": f"/arch/{rid_s}.h5", "experimental_unit_id": rid_s, "subject_id": rid_s, "group": "Sham", "compound_arm": "Vehicle"})
+        ev_rows.extend(
+            [
+                {"recording_id": rid_s, "event_id": "e1", "phase": "baseline", "condition": "ACSF", "role": "baseline", "start_s": 0.0, "stop_s": 60.0},
+                {"recording_id": rid_s, "event_id": "e2", "phase": "vehicle", "condition": "Veh", "start_s": 60.0, "stop_s": 120.0},
+            ]
+        )
+        sp_s = _deterministic_spikes(0.0, 120.0, 2.0)
+        _write_curated_recording(deriv_carm, rid_s, [("u1", 0.0, 0.0), ("u2", 50.0, 0.0)], {"u1": sp_s, "u2": sp_s}, duration_s=120.0)
+        for arm, post_hz in (("Vehicle", 8.0), ("Ketamine", 2.1)):
+            rid = f"sni_{i}_{arm}"
+            rec_rows.append({"recording_id": rid, "recording_path": f"/arch/{rid}.h5", "experimental_unit_id": rid, "subject_id": f"sni_subj_{i}", "group": "SNI", "compound_arm": arm})
+            ev_rows.extend(
+                [
+                    {"recording_id": rid, "event_id": "e1", "phase": "baseline", "condition": "ACSF", "role": "baseline", "start_s": 0.0, "stop_s": 60.0},
+                    {"recording_id": rid, "event_id": "e2", "phase": f"drug_{arm}", "condition": arm, "role": "drug", "start_s": 60.0, "stop_s": 120.0},
+                ]
+            )
+            sp_d = np.concatenate([_deterministic_spikes(0.0, 60.0, 8.0), _deterministic_spikes(60.0, 120.0, post_hz)])
+            _write_curated_recording(deriv_carm, rid, [("u1", 0.0, 0.0), ("u2", 50.0, 0.0)], {"u1": sp_d, "u2": sp_d}, duration_s=120.0)
+    # Add 1 extra unpaired Vehicle SNI subject to exercise one-sided unmatched paired-block fallback
+    rec_rows.append({"recording_id": "sni_extra_veh", "recording_path": "/arch/sni_extra_veh.h5", "experimental_unit_id": "sni_extra_veh", "subject_id": "sni_subj_extra", "group": "SNI", "compound_arm": "Vehicle"})
+    ev_rows.extend(
+        [
+            {"recording_id": "sni_extra_veh", "event_id": "e1", "phase": "baseline", "condition": "ACSF", "role": "baseline", "start_s": 0.0, "stop_s": 60.0},
+            {"recording_id": "sni_extra_veh", "event_id": "e2", "phase": "vehicle", "condition": "Veh", "start_s": 60.0, "stop_s": 120.0},
+        ]
+    )
+    sp_ex = _deterministic_spikes(0.0, 120.0, 8.0)
+    _write_curated_recording(deriv_carm, "sni_extra_veh", [("u1", 0.0, 0.0), ("u2", 50.0, 0.0)], {"u1": sp_ex, "u2": sp_ex}, duration_s=120.0)
+    pd.DataFrame(rec_rows).to_csv(deriv_carm / "metadata" / "recordings.csv", index=False)
+    pd.DataFrame(ev_rows).to_csv(deriv_carm / "metadata" / "events.csv", index=False)
+    freeze_canonical_bundle(deriv_carm, sorter="kilosort4")
+
+    out_carm = tmp_path / "out_pb1_r3"
+    sni_ketamine_rescue_screen.run_sni_ketamine_rescue_screen(
+        deriv_carm, out_carm, arm_column="compound_arm", minimum_n_for_test=4
+    )
+    ok_carm, issues_carm = validate_custom_analysis_dir(out_carm, deriv_carm)
+    assert ok_carm, f"Custom --arm-column output failed validator: {issues_carm}"
+    rank_carm = pd.read_parquet(out_carm / "compound_rescue_ranking.parquet")
+    ket_carm = rank_carm.loc[(rank_carm["group"] == "SNI") & (rank_carm["compound_arm"] == "Ketamine")].iloc[0]
+    assert ket_carm["vs_vehicle_test_status"] == "tested_paired_wilcoxon_unpaired_excluded_vs_vehicle"
+
+    # 3) Playbook 2: overlapping-window baseline normalization does NOT double-count overlapping windows
+    # & local channel glitch does NOT wipe unaffected clean units' estimable flag
+    deriv_pk3 = tmp_path / "deriv_pk_r3"
+    (deriv_pk3 / "metadata").mkdir(parents=True)
+    pd.DataFrame(
+        [
+            {"recording_id": "pk_r3", "recording_path": "/arch/pk_r3.h5", "experimental_unit_id": "pk_r3", "subject_id": "pk_r3", "group": "WT", "treatment_arm": "Drug"},
+            {"recording_id": "pk_r3_veh0", "recording_path": "/arch/pk_r3_veh0.h5", "experimental_unit_id": "pk_r3_veh0", "subject_id": "pk_r3_veh0", "group": "WT", "treatment_arm": "Vehicle"},
+        ]
+    ).to_csv(deriv_pk3 / "metadata" / "recordings.csv", index=False)
+    pd.DataFrame(
+        [
+            {"recording_id": "pk_r3", "event_id": "e1", "phase": "baseline", "condition": "ACSF", "role": "baseline", "start_s": 0.0, "stop_s": 120.0},
+            {"recording_id": "pk_r3", "event_id": "e2", "phase": "drug", "condition": "DRG", "role": "drug", "start_s": 120.0, "stop_s": 240.0},
+            {"recording_id": "pk_r3_veh0", "event_id": "e1", "phase": "baseline", "condition": "ACSF", "role": "baseline", "start_s": 0.0, "stop_s": 120.0},
+            {"recording_id": "pk_r3_veh0", "event_id": "e2", "phase": "vehicle", "condition": "Veh", "start_s": 120.0, "stop_s": 240.0},
+        ]
+    ).to_csv(deriv_pk3 / "metadata" / "events.csv", index=False)
+    # 10 Hz in [0,30) U [90,120) and 2 Hz in [30,90) -> exact baseline mean = 6.0 Hz (overlap bug yielded 4.67 Hz!)
+    sp_nonunif = np.concatenate(
+        [
+            _deterministic_spikes(0.0, 30.0, 10.0),
+            _deterministic_spikes(30.0, 90.0, 2.0),
+            _deterministic_spikes(90.0, 120.0, 10.0),
+            _deterministic_spikes(120.0, 240.0, 2.0),
+        ]
+    )
+    # Local 40 s mask on channel 1 (u2) during [120, 160) should make u2 non-estimable on [120, 180) only if >30s masked, while u1 (ch 0) stays estimable!
+    _write_curated_recording(
+        deriv_pk3,
+        "pk_r3",
+        [("u1", 0.0, 0.0), ("u2", 50.0, 0.0)],
+        {"u1": sp_nonunif, "u2": sp_nonunif},
+        duration_s=240.0,
+        bad_intervals_rows=[{"recording_id": "pk_r3", "channel_id": "1", "start_s": 120.0, "stop_s": 160.0, "reason": "sat", "source": "scan"}],
+    )
+    # Vehicle recording has good channels but 0 curated SUA units -> detrend_method="auto" must cleanly fall back to "none"
+    _write_curated_recording(deriv_pk3, "pk_r3_veh0", [("u_noise", 0.0, 0.0)], {}, duration_s=240.0)
+    sua_veh0 = deriv_pk3 / "recordings" / "pk_r3_veh0" / "spikes" / "kilosort4" / "sua"
+    auto_v0 = pd.read_parquet(sua_veh0 / AUTOMATIC_METRICS_NAME)
+    auto_v0["quality_tier"] = "multi_unit_or_noise"
+    auto_v0.to_parquet(sua_veh0 / AUTOMATIC_METRICS_NAME, index=False)
+    cur_v0 = auto_v0.copy()
+    cur_v0[SOURCE_METRICS_HASH_COLUMN] = metrics_file_sha256(sua_veh0 / AUTOMATIC_METRICS_NAME)
+    cur_v0.to_parquet(sua_veh0 / CURATED_METRICS_NAME, index=False)
+    freeze_canonical_bundle(deriv_pk3, sorter="kilosort4")
+
+    out_pk3 = tmp_path / "out_pk_r3"
+    res_pk3 = sliding_window_pkpd.run_sliding_window_pkpd(
+        deriv_pk3, out_pk3, window_s=60.0, step_s=10.0, detrend_method="auto", minimum_n_for_test=4
+    )
+    assert res_pk3["detrend_method_applied"] == "none"
+    tc_pk3 = pd.read_parquet(out_pk3 / "unit_sliding_pkpd_timecourse.parquet")
+    u1_base = tc_pk3.loc[tc_pk3["unit_id"] == "u1", "firing_rate_hz_baseline"].iloc[0]
+    assert float(u1_base) == pytest.approx(6.0, rel=0.03)
+    w_drug0 = tc_pk3.loc[(tc_pk3["pkpd_epoch"] == "drug") & (tc_pk3["start_s"] == 120.0)].set_index("unit_id")
+    assert bool(w_drug0.loc["u1", "estimable"]) is True
+    assert np.isfinite(w_drug0.loc["u1", "firing_rate_hz"])
+    assert bool(w_drug0.loc["u2", "estimable"]) is False
+    assert np.isnan(w_drug0.loc["u2", "firing_rate_hz"])
+
+    # 4) Playbook 3: sttc_dt_s <= 0 validation + high-asymptote c_inf=0.65 exponential decay fit
+    with pytest.raises(ValueError, match="sttc_dt_s"):
+        pb3_mod.run_spatial_distance_coupling(deriv_pk3, tmp_path / "out_pb3_bad", sttc_dt_s=0.0)
+    d_arr = np.linspace(20.0, 1200.0, 24)
+    sttc_hi = 0.65 + 0.25 * np.exp(-d_arr / 200.0)
+    lam_hi = pb3_mod._estimate_exponential_decay_lambda_um(d_arr, sttc_hi)
+    assert np.isfinite(lam_hi) and lam_hi == pytest.approx(200.0, rel=0.05)
+
+
+def test_round4_playbooks_edge_cases_and_manifest_contracts(tmp_path: Path) -> None:
+    """Round 4 regressions across all 3 standalone AxonFlow-Agent playbooks."""
+    import json
+
+    from maxone_mea.downstream.validator import validate_custom_analysis_dir
+
+    from axonflow_agent.playbooks import sliding_window_pkpd as pb2_mod
+    from axonflow_agent.playbooks import sni_ketamine_rescue_screen as pb1_mod
+    from axonflow_agent.playbooks import spatial_distance_coupling as pb3_mod
+
+    # 1) Playbook 1: explicit post_phase matching washout name overrides washout heuristic + parameter validation
+    row_wash = pd.Series(
+        {"recording_id": "r1", "event_id": "e3", "phase": "washout_after_KET", "condition": "ACSF", "role": "washout"}
+    )
+    assert pb1_mod._canonical_stage_label(row_wash, set(), None, "washout_after_KET") == "post_treatment"
+    for bad_kw in (
+        {"hypersynchrony_z_max": 0.0},
+        {"hypersynchrony_z_max": float("nan")},
+        {"silence_floor_fraction_of_healthy": -0.1},
+        {"weights": (0.0, 0.0, 0.0, 1.0)},
+    ):
+        with pytest.raises(ValueError):
+            pb1_mod.run_sni_ketamine_rescue_screen(tmp_path, tmp_path / "bad_pb1", **bad_kw)  # type: ignore[arg-type]
+
+    # 2) Build an early-stopped cohort (duration=120s, but protocol declares terminal washout [120, 180) beyond recording!)
+    deriv = tmp_path / "deriv_r4_early_stop"
+    (deriv / "metadata").mkdir(parents=True)
+    coords = [("u1", 10.0, 10.0), ("u2", 80.0, 20.0), ("u3", 300.0, 200.0)]
+    rec_rows, ev_rows = [], []
+    specs = [
+        ("sh1", "Sham", "Vehicle", 2.0, 2.0),
+        ("sh2", "Sham", "Vehicle", 2.2, 2.1),
+        ("sh3", "Sham", "Vehicle", 1.9, 2.0),
+        ("sn1", "SNI", "Vehicle", 6.0, 5.8),
+        ("sn2", "SNI", "Ketamine", 6.2, 2.3),
+        ("sn3", "SNI", "Ketamine", 5.9, 2.1),
+    ]
+    for rid, grp, arm, r_b, r_d in specs:
+        rec_rows.append(
+            {
+                "recording_id": rid,
+                "recording_path": f"/arch/{rid}.h5",
+                "experimental_unit_id": rid,
+                "subject_id": rid,
+                "group": grp,
+                "treatment_arm": arm,
+            }
+        )
+        ev_rows.extend(
+            [
+                {"recording_id": rid, "event_id": "e1", "phase": "baseline_ACSF", "condition": "ACSF", "role": "baseline", "start_s": 0.0, "stop_s": 60.0},
+                {"recording_id": rid, "event_id": "e2", "phase": "drug_main", "condition": arm, "role": "drug", "start_s": 60.0, "stop_s": 120.0},
+                # Declared beyond recording end (120..180 on a 120s recording)!
+                {"recording_id": rid, "event_id": "e3", "phase": "washout_late", "condition": "ACSF", "role": "washout", "start_s": 120.0, "stop_s": 180.0},
+            ]
+        )
+        sp = np.concatenate([_deterministic_spikes(0.0, 60.0, r_b), _deterministic_spikes(60.0, 120.0, r_d)])
+        _write_curated_recording(deriv, rid, coords, {"u1": sp, "u2": sp, "u3": sp}, duration_s=120.0)
+    pd.DataFrame(rec_rows).to_csv(deriv / "metadata" / "recordings.csv", index=False)
+    pd.DataFrame(ev_rows).to_csv(deriv / "metadata" / "events.csv", index=False)
+    freeze_canonical_bundle(deriv, sorter="kilosort4")
+
+    # Playbook 1 runs cleanly on early-stopped recording and records baseline_phase/post_phase in manifest
+    out_pb1 = tmp_path / "out_pb1_r4"
+    pb1_mod.run_sni_ketamine_rescue_screen(
+        deriv, out_pb1, baseline_phase="baseline_ACSF", post_phase="drug_main", minimum_n_for_test=4
+    )
+    ok1, iss1 = validate_custom_analysis_dir(out_pb1, deriv)
+    assert ok1, f"Playbook 1 failed validator on early-stopped recording: {iss1}"
+    man1 = json.loads((out_pb1 / "run_manifest.json").read_text(encoding="utf-8"))
+    assert man1["config"]["baseline_phase"] == "baseline_ACSF"
+    assert man1["config"]["post_phase"] == "drug_main"
+
+    # Playbook 2 retains unobservable beyond-recording washout placeholder -> validator passes AND vehicle_arm recorded
+    out_pb2 = tmp_path / "out_pb2_r4"
+    pb2_mod.run_sliding_window_pkpd(
+        deriv, out_pb2, window_s=30.0, step_s=30.0, detrend_method="none", vehicle_arm="Vehicle", minimum_n_for_test=4
+    )
+    ok2, iss2 = validate_custom_analysis_dir(out_pb2, deriv)
+    assert ok2, f"Playbook 2 failed validator on early-stopped recording: {iss2}"
+    man2 = json.loads((out_pb2 / "run_manifest.json").read_text(encoding="utf-8"))
+    assert man2["config"]["vehicle_arm"] == "Vehicle"
+    tc2 = pd.read_parquet(out_pb2 / "unit_sliding_pkpd_timecourse.parquet")
+    w_wash = tc2.loc[tc2["parent_event_id"] == "e3"]
+    assert not w_wash.empty and not bool(w_wash["estimable"].any())
+
+    # Playbook 3 runs cleanly on early-stopped recording without crashing compute_sttc_edges
+    out_pb3 = tmp_path / "out_pb3_r4"
+    pb3_mod.run_spatial_distance_coupling(deriv, out_pb3, minimum_n_for_test=4)
+    ok3, iss3 = validate_custom_analysis_dir(out_pb3, deriv)
+    assert ok3, f"Playbook 3 failed validator on early-stopped recording: {iss3}"
+
+
+def test_round5_spatial_early_stop_common_pairs_and_blank_phase_fallbacks(tmp_path: Path) -> None:
+    """Round 5 regressions: observable common_pair_* on early-stopped recordings & blank/NaN phase fallback in PB1/PB3."""
+    from maxone_mea.downstream.validator import validate_custom_analysis_dir
+
+    from axonflow_agent.playbooks import sni_ketamine_rescue_screen as pb1_mod
+    from axonflow_agent.playbooks import spatial_distance_coupling as pb3_mod
+
+    deriv = tmp_path / "deriv_r5_blank_phase"
+    (deriv / "metadata").mkdir(parents=True)
+    coords = [("u1", 10.0, 10.0), ("u2", 50.0, 20.0), ("u3", 300.0, 200.0)]
+    rec_rows, ev_rows = [], []
+    specs = [
+        ("sh1", "Sham", "Vehicle", 2.0, 2.0),
+        ("sh2", "Sham", "Vehicle", 2.2, 2.1),
+        ("sh3", "Sham", "Vehicle", 1.9, 2.0),
+        ("sn1", "SNI", "Vehicle", 6.0, 5.8),
+        ("sn2", "SNI", "Ketamine", 6.2, 2.3),
+        ("sn3", "SNI", "Ketamine", 5.9, 2.1),
+    ]
+    for rid, grp, arm, r_b, r_d in specs:
+        rec_rows.append(
+            {
+                "recording_id": rid,
+                "recording_path": f"/arch/{rid}.h5",
+                "experimental_unit_id": rid,
+                "subject_id": rid,
+                "group": grp,
+                "treatment_arm": arm,
+            }
+        )
+        ev_rows.extend(
+            [
+                # Optional `phase` omitted (valid 5-column contract + role) + early-stopped washout [120, 180)
+                {"recording_id": rid, "event_id": "e1", "condition": "baseline_ACSF", "role": "baseline", "start_s": 0.0, "stop_s": 60.0},
+                {"recording_id": rid, "event_id": "e2", "condition": "drug_main", "role": "drug", "start_s": 60.0, "stop_s": 120.0},
+                {"recording_id": rid, "event_id": "e3", "condition": "washout_late", "role": "washout", "start_s": 120.0, "stop_s": 180.0},
+            ]
+        )
+        sp = np.concatenate([_deterministic_spikes(0.0, 60.0, r_b), _deterministic_spikes(60.0, 120.0, r_d)])
+        _write_curated_recording(deriv, rid, coords, {"u1": sp, "u2": sp, "u3": sp}, duration_s=120.0)
+    pd.DataFrame(rec_rows).to_csv(deriv / "metadata" / "recordings.csv", index=False)
+    pd.DataFrame(ev_rows).to_csv(deriv / "metadata" / "events.csv", index=False)
+    freeze_canonical_bundle(deriv, sorter="kilosort4")
+
+    # 1) Playbook 3 preserves common_pair_* on observable phases AND computes paired contrasts without "nan" label mismatch
+    out_pb3 = tmp_path / "out_pb3_r5"
+    pb3_mod.run_spatial_distance_coupling(deriv, out_pb3, minimum_n_for_test=4)
+    ok3, iss3 = validate_custom_analysis_dir(out_pb3, deriv)
+    assert ok3, f"Playbook 3 failed validator on blank-phase early-stopped recording: {iss3}"
+    rec_sp = pd.read_parquet(out_pb3 / "recording_spatial_coupling_summary.parquet")
+    obs_sp = rec_sp.loc[rec_sp["event_id"].isin({"e1", "e2"})]
+    assert (obs_sp["n_common_estimable_pairs"] > 0).all()
+    assert obs_sp["common_pair_short_local_mean_sttc"].notna().all()
+    ctr_sp = pd.read_parquet(out_pb3 / "subject_spatial_coupling_contrasts.parquet")
+    drug_ctr = ctr_sp.loc[
+        (ctr_sp["comparison"] == "drug_main")
+        & ctr_sp["endpoint"].isin({"short_local_mean_sttc", "common_pair_short_local_mean_sttc"})
+    ]
+    assert not drug_ctr.empty and (drug_ctr["n_pairs"] > 0).all()
+
+    # 2) Playbook 1 runs cleanly with blank phase cells and does not leak non-baseline events into baseline burst calibration
+    out_pb1 = tmp_path / "out_pb1_r5"
+    pb1_mod.run_sni_ketamine_rescue_screen(deriv, out_pb1, post_phase="drug_main", minimum_n_for_test=4)
+    ok1, iss1 = validate_custom_analysis_dir(out_pb1, deriv)
+    assert ok1, f"Playbook 1 failed validator on blank-phase recording: {iss1}"
+
+
+# --------------------------------------------------------------------------- #
+# 16. Real-Data 0812 PVN Regression (R8): Multi-Dose Per-Arm Washout Isolation
+#     and Pre-Baseline Settle Exclusion in Sliding-Window PK/PD Playbook
+# --------------------------------------------------------------------------- #
+def test_pkpd_multidose_per_arm_washout_isolation_and_settle_exclusion(tmp_path: Path) -> None:
+    deriv = tmp_path / "deriv_r8_multidose"
+    (deriv / "metadata").mkdir(parents=True)
+    coords = [("u1", 10.0, 10.0), ("u2", 80.0, 20.0)]
+    rec_rows = [
+        {
+            "recording_id": "pvn_01",
+            "recording_path": "/arch/pvn_01.h5",
+            "experimental_unit_id": "slice_01",
+            "subject_id": "mouse_01",
+            "group": "PVN",
+        }
+    ]
+    ev_rows = [
+        {"recording_id": "pvn_01", "event_id": "settle_01", "phase": "pre_baseline_settle", "condition": "ACSF", "role": "settle", "start_s": 0.0, "stop_s": 60.0},
+        {"recording_id": "pvn_01", "event_id": "baseline_01", "phase": "baseline_ACSF", "condition": "ACSF", "role": "baseline", "start_s": 60.0, "stop_s": 150.0},
+        {"recording_id": "pvn_01", "event_id": "drug_01", "phase": "dose_1", "condition": "KET", "role": "drug", "concentration_nM": 100000.0, "start_s": 150.0, "stop_s": 240.0},
+        {"recording_id": "pvn_01", "event_id": "washout_01", "phase": "washout_1", "condition": "ACSF", "role": "washout", "start_s": 240.0, "stop_s": 330.0},
+        {"recording_id": "pvn_01", "event_id": "drug_02", "phase": "dose_2", "condition": "KET", "role": "drug", "concentration_nM": 300000.0, "start_s": 330.0, "stop_s": 420.0},
+        {"recording_id": "pvn_01", "event_id": "washout_02", "phase": "washout_2", "condition": "ACSF", "role": "washout", "start_s": 420.0, "stop_s": 510.0},
+    ]
+    sp = np.concatenate(
+        [
+            _deterministic_spikes(0.0, 60.0, 6.0),
+            _deterministic_spikes(60.0, 150.0, 8.0),
+            _deterministic_spikes(150.0, 240.0, 4.0),
+            _deterministic_spikes(240.0, 330.0, 7.0),
+            _deterministic_spikes(330.0, 420.0, 2.0),
+            _deterministic_spikes(420.0, 510.0, 5.0),
+        ]
+    )
+    _write_curated_recording(deriv, "pvn_01", coords, {"u1": sp, "u2": sp}, duration_s=510.0)
+    pd.DataFrame(rec_rows).to_csv(deriv / "metadata" / "recordings.csv", index=False)
+    pd.DataFrame(ev_rows).to_csv(deriv / "metadata" / "events.csv", index=False)
+    freeze_canonical_bundle(deriv, sorter="kilosort4")
+
+    # Without --drug-phase, multi-dose guard fires (and pre_baseline_settle is NOT listed as a drug phase)
+    with pytest.raises(ValueError, match="multiple distinct drug phases") as exc_info:
+        sliding_window_pkpd.run_sliding_window_pkpd(deriv, tmp_path / "out_fail", window_s=30.0, step_s=30.0)
+    assert "pre_baseline_settle" not in str(exc_info.value)
+
+    for dph, expected_wash in (("dose_1", {"washout_01"}), ("dose_2", {"washout_02"})):
+        out_dir = tmp_path / f"out_{dph}"
+        sliding_window_pkpd.run_sliding_window_pkpd(
+            deriv, out_dir, window_s=30.0, step_s=30.0, drug_phase=dph, minimum_n_for_test=4
+        )
+        ok, issues = validate_custom_analysis.validate_custom_analysis_dir(out_dir, deriv)
+        assert ok is True, f"{dph} failed validator: {issues}"
+        tc = pd.read_parquet(out_dir / "unit_sliding_pkpd_timecourse.parquet")
+        assert set(tc.loc[tc["pkpd_epoch"] == "washout", "parent_event_id"].astype(str)) == expected_wash
+        assert set(tc.loc[tc["pkpd_epoch"] == "drug", "phase"].astype(str)) == {dph}
+        assert set(tc.loc[tc["parent_event_id"] == "settle_01", "pkpd_epoch"].astype(str)) == {"other"}
+
+
+
+
+
+
+
 

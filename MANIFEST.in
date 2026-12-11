@@ -1,0 +1,16 @@
+include LICENSE
+include README.md
+include SKILL.md
+include requirements.txt
+recursive-include agents *.yaml
+recursive-include references *.md
+recursive-include playbooks *.py
+recursive-include scripts *.py
+include assets/workflow_overview.svg
+include assets/FONT-LICENSE.txt
+include assets/README.md
+recursive-include src/axonflow_agent *.py *.md *.yaml *.svg *.txt py.typed
+recursive-include tests *.py
+exclude assets/workflow_overview.png
+exclude assets/workflow_overview.pdf
+global-exclude __pycache__ *.py[cod] *.nbc *.nbi .DS_Store

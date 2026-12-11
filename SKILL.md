@@ -1,11 +1,11 @@
 ---
 name: axonflow-agent
-description: AI research agent for MaxWell MaxOne HD-MEA pharmacology, evoked stimulation (electrical/optogenetic/high-K+), longitudinal drift diagnosis, and personalized drug-screening modeling (Sham/SNI + Ketamine rescue trajectories). Powered by the locked scientific core `axonflow==2.0.6` (zero algorithm fork). Use for Chinese or English requests involving MEA分析、MUA下降/信号漂移排查、电刺激/光遗传/高钾挑战分析、SNI疾病模型与Ketamine药物逆转评分、自定义时间窗动力学、距离依赖功能连接、SUA人工波形审核闭环.
+description: AI research agent for MaxWell MaxOne HD-MEA pharmacology, evoked stimulation (electrical/optogenetic/high-K+), longitudinal drift diagnosis, and personalized drug-screening modeling (Sham/SNI + Ketamine rescue trajectories). Powered by the locked scientific core `axonflow-mea==2.0.7` (zero algorithm fork). Use for requests involving HD-MEA analysis, MUA decline or signal drift troubleshooting, electrical/optogenetic/high-K+ challenge protocols, SNI disease phenotype and Ketamine drug-rescue scoring, sliding-window PK/PD kinetics, spatial distance-dependent STTC coupling, and human-in-the-loop SUA waveform curation.
 ---
 
 # AxonFlow Agent (`axonflow-agent`)
 
-This skill pairs **deterministic, bit-identical upstream signal processing** (via the shared core package `axonflow==2.0.6`) with **bespoke, study-design-aware downstream modeling** built strictly on invariant-enforcing primitives (`maxone_mea.downstream`).
+This skill pairs **deterministic, bit-identical upstream signal processing** (via the shared core package `axonflow-mea==2.0.7`) with **bespoke, study-design-aware downstream modeling** built strictly on invariant-enforcing primitives (`maxone_mea.downstream`).
 
 > **Zero-Fork Rule**: Never write ad-hoc raw-H5 filtering, homemade spike sorters, or unmasked rate calculations. Upstream always runs through `mea` (`maxone_mea.cli`) to produce a hash-locked `derivatives/bundle_lock.json`. All personalized downstream scripts must consume `load_canonical_bundle()` and `maxone_mea.downstream` primitives, then pass `scripts/validate_custom_analysis.py`.
 
@@ -22,7 +22,7 @@ This skill pairs **deterministic, bit-identical upstream signal processing** (vi
 
 ### Runtime Environment & Path Discovery (Stateless Subshells)
 - Each agent terminal command runs in a fresh shell where `conda activate` does not persist. Discover the installed `mea` / `python` binary explicitly (e.g. `MEA_BIN=$(command -v mea || true); [ -n "$MEA_BIN" ] || for p in "$HOME"/.conda/envs/mea-analysis/bin/mea "$HOME"/mamba/envs/mea-analysis/bin/mea "$HOME"/mambaforge/envs/mea-analysis/bin/mea "$HOME"/miniforge3/envs/mea-analysis/bin/mea "$HOME"/miniconda3/envs/mea-analysis/bin/mea "$HOME"/anaconda3/envs/mea-analysis/bin/mea /home/anaconda3/envs/mea-analysis/bin/mea /opt/conda/envs/mea-analysis/bin/mea; do [ -x "$p" ] && MEA_BIN="$p" && break; done` and `PY_BIN="$(dirname "$MEA_BIN")/python"`) and invoke `"$MEA_BIN"` / `"$PY_BIN"` directly instead of chaining `conda activate`.
-- Resolve `SKILL_DIR` to the actual installed folder containing this `SKILL.md` (checking `~/.agents/skills/axonflow-agent`, `~/.claude/skills/axonflow-agent`, `~/.codex/skills/axonflow-agent`, `~/.cursor/skills/axonflow-agent`, or the current skill path) before running any script under `playbooks/` or `scripts/`.
+- Resolve `SKILL_DIR` to the actual installed folder containing this `SKILL.md` (checking `~/.agents/skills/axonflow-agent`, `~/.claude/skills/axonflow-agent`, `~/.codex/skills/axonflow-agent`, `./.cursor/skills/axonflow-agent`, `~/.cursor/skills/axonflow-agent`, or the current skill path — installed via `pip install axonflow-agent==2.0.7 && axonflow-agent install-skill` or `git clone`) before running any script under `playbooks/` or `scripts/`.
 
 ---
 

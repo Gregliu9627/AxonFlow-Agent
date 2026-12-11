@@ -1,0 +1,86 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "axonflow-agent"
+dynamic = ["version"]
+description = "Companion AI research agent skill and guardrailed downstream playbooks for AxonFlow HD-MEA analysis"
+readme = "README.md"
+requires-python = ">=3.10,<3.14"
+license = {text = "MIT"}
+authors = [
+    {name = "AxonFlow Contributors"},
+]
+keywords = [
+    "electrophysiology",
+    "HD-MEA",
+    "MaxOne",
+    "MaxWell",
+    "pharmacology",
+    "AI-agent",
+    "neuroscience",
+    "axonflow",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
+dependencies = [
+    "axonflow-mea==2.0.7",
+    "matplotlib>=3.8",
+    "click>=8.2",
+    "typer>=0.12",
+]
+
+[project.optional-dependencies]
+docs = [
+    "playwright>=1.40",
+]
+dev = [
+    "pytest>=8",
+    "ruff>=0.6",
+]
+
+[project.urls]
+Homepage = "https://github.com/Gregliu9627/AxonFlow-Agent"
+Repository = "https://github.com/Gregliu9627/AxonFlow-Agent"
+Issues = "https://github.com/Gregliu9627/AxonFlow-Agent/issues"
+CorePackage = "https://github.com/Gregliu9627/AxonFlow"
+
+[project.scripts]
+axonflow-agent = "axonflow_agent.cli:app"
+
+[tool.setuptools.dynamic]
+version = {attr = "axonflow_agent.__version__"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["axonflow_agent*"]
+
+[tool.setuptools.package-data]
+axonflow_agent = [
+    "py.typed",
+    "skill_data/SKILL.md",
+    "skill_data/agents/*.yaml",
+    "skill_data/references/*.md",
+    "skill_data/assets/*.svg",
+    "skill_data/assets/*.txt",
+    "skill_data/assets/*.md",
+    "skill_data/playbooks/*.py",
+    "skill_data/scripts/*.py",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"

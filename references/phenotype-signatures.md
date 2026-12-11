@@ -112,7 +112,8 @@ python -m maxone_mea.bundled_workflows.run_mea_pipeline \
   --config maxwell_pharmacology.yaml \
   --output-root DERIVATIVES \
   --stages phenotype-signatures \
-  --signature-plan PROJECT/signature_plan.yaml
+  --signature-plan PROJECT/signature_plan.yaml \
+  --execute
 ```
 
 This command expects previously generated per-recording SUA features, network

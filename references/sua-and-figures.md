@@ -454,7 +454,9 @@ through `maxone_mea.paths`:
 - `--derivatives` (the root holding `metadata/`, `recordings/`, `group/`);
 - `--recording-id`;
 - `--sorter` (optional; detected when only one sorter tree carries SUA);
-- `--events` (required: the reviewed table `unit-features` was computed with).
+- `--events` (required: the reviewed table `unit-features` was computed with);
+- `--config` (optional: pipeline YAML; defaults to the configuration saved by `postprocess`);
+- `--ignore-manual-curation` (optional exploratory bypass flag; never pass without explicit researcher authorization).
 
 No script reads its location from environment variables.
 
