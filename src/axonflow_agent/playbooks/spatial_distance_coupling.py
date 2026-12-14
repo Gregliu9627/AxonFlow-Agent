@@ -404,79 +404,146 @@ def _render_spatial_coupling_figure(
     short_max_um: float = 150.0,
     medium_max_um: float = 500.0,
 ) -> list[str]:
+    from maxone_mea.downstream.plotting import (
+        _draw_box_strip,
+        build_cohort_palette,
+        despine_axes,
+        place_smart_legend,
+        publication_style_context,
+        resolve_stratum_column,
+        save_publication_figure,
+    )
+
     fig_dir = out_dir / "figures"
     fig_dir.mkdir(parents=True, exist_ok=True)
-    saved: list[str] = []
     stem = "spatial_distance_coupling_profile"
     if subject_bins.empty:
-        return saved
+        return []
 
     try:
-        import matplotlib
+        with publication_style_context():
+            import matplotlib.pyplot as plt
 
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
+            bin_labels = [
+                f"Short\n({min_pair_distance_um:g}–{short_max_um:g} µm)",
+                f"Medium\n({short_max_um:g}–{medium_max_um:g} µm)",
+                f"Long\n(>{medium_max_um:g} µm)",
+            ]
+            plot_df, stratum_col, strata = resolve_stratum_column(subject_bins)
+            palette = build_cohort_palette(strata)
+            phases = list(dict.fromkeys(plot_df["analysis_label"].astype(str)))
+            linestyles = ("-", "--", ":", "-.")
+            markers = ("o", "s", "^", "D")
 
-        fig, ax = plt.subplots(figsize=(7.6, 4.5), dpi=200)
-        palette = ["#1d4ed8", "#dc2626", "#059669", "#d97706", "#7c3aed", "#0f766e", "#be123c", "#4338ca"]
-        bin_labels = [
-            f"Short ({min_pair_distance_um:g}–{short_max_um:g} µm)",
-            f"Medium ({short_max_um:g}–{medium_max_um:g} µm)",
-            f"Long (>{medium_max_um:g} µm)",
-        ]
-
-        plot_df = subject_bins.copy()
-        stratum_parts: list[str] = []
-        if "group" in plot_df.columns and plot_df["group"].astype(str).nunique(dropna=True) > 1:
-            stratum_parts.append("group")
-        if (
-            "treatment_arm" in plot_df.columns
-            and plot_df["treatment_arm"].astype(str).nunique(dropna=True) > 1
-            and not (
-                "group" in stratum_parts
-                and (plot_df["treatment_arm"].astype(str) == plot_df["group"].astype(str)).all()
+            fig, (ax_cd, ax_cp) = plt.subplots(
+                1,
+                2,
+                figsize=(12.2, 4.5),
+                gridspec_kw={"width_ratios": [1.3, 1.0]},
             )
-        ):
-            stratum_parts.append("treatment_arm")
-        stratum_parts.append("analysis_label")
-        plot_df["_plot_stratum"] = plot_df[stratum_parts].astype(str).agg(" · ".join, axis=1)
 
-        strata = list(dict.fromkeys(plot_df["_plot_stratum"].astype(str)))
-        plotted_any = False
-        for idx, label in enumerate(strata):
-            color = palette[idx % len(palette)]
-            sub = plot_df.loc[plot_df["_plot_stratum"].astype(str) == label]
-            xs, meds, q25s, q75s = [], [], [], []
-            for b_idx, col in enumerate(
-                ("short_local_mean_sttc", "medium_mesoscale_mean_sttc", "long_range_mean_sttc")
-            ):
-                if col not in sub.columns:
-                    continue
-                vals = pd.to_numeric(sub[col], errors="coerce").dropna().to_numpy(float)
-                if len(vals):
-                    xs.append(b_idx)
-                    meds.append(float(np.median(vals)))
-                    q25s.append(float(np.percentile(vals, 25)))
-                    q75s.append(float(np.percentile(vals, 75)))
-            if xs:
-                ax.plot(xs, meds, marker="o", linewidth=2.4, color=color, label=f"{label} (median ± IQR)")
-                ax.fill_between(xs, q25s, q75s, color=color, alpha=0.14)
-                plotted_any = True
+            # Panel A: Distance-binned C(d) encoded cleanly by stratum=color and phase=linestyle/marker
+            plotted_any = False
+            for s_name in strata:
+                color = palette[s_name]
+                for p_idx, ph_name in enumerate(phases):
+                    sub = plot_df.loc[
+                        (plot_df[stratum_col].astype(str) == s_name)
+                        & (plot_df["analysis_label"].astype(str) == ph_name)
+                    ]
+                    if sub.empty:
+                        continue
+                    n_subj = int(sub["inference_unit_id"].nunique())
+                    xs, meds, q25s, q75s = [], [], [], []
+                    for b_idx, col in enumerate(
+                        ("short_local_mean_sttc", "medium_mesoscale_mean_sttc", "long_range_mean_sttc")
+                    ):
+                        if col not in sub.columns:
+                            continue
+                        vals = pd.to_numeric(sub[col], errors="coerce").dropna().to_numpy(float)
+                        if len(vals):
+                            xs.append(b_idx)
+                            meds.append(float(np.median(vals)))
+                            q25s.append(float(np.percentile(vals, 25)))
+                            q75s.append(float(np.percentile(vals, 75)))
+                    if xs:
+                        lbl = f"{s_name} · {ph_name} (n={n_subj})" if len(strata) > 1 else f"{ph_name} (n={n_subj})"
+                        ax_cd.plot(
+                            xs,
+                            meds,
+                            marker=markers[p_idx % len(markers)],
+                            linestyle=linestyles[p_idx % len(linestyles)],
+                            linewidth=2.1,
+                            color=color,
+                            label=lbl,
+                        )
+                        if len(strata) * len(phases) <= 4:
+                            ax_cd.fill_between(xs, q25s, q75s, color=color, alpha=0.11)
+                        plotted_any = True
 
-        ax.set_xticks([0, 1, 2])
-        ax.set_xticklabels(bin_labels)
-        ax.set_ylabel("Pairwise STTC")
-        ax.set_title("Rotation/Translation-Invariant Distance Coupling C(d)", fontsize=11, fontweight="bold")
-        ax.grid(True, linestyle="--", alpha=0.35)
-        if plotted_any:
-            ax.legend(frameon=False, fontsize=8.5)
-        fig.tight_layout()
-        for ext in ("svg", "png"):
-            p = fig_dir / f"{stem}.{ext}"
-            fig.savefig(p)
-            saved.append(str(p))
-        plt.close(fig)
-        return saved
+            ax_cd.set_xticks([0, 1, 2])
+            ax_cd.set_xticklabels(bin_labels)
+            ax_cd.set_ylabel("Pairwise STTC")
+            ax_cd.set_title("A. Invariant Distance Coupling C(d)", pad=8)
+            despine_axes(ax_cd, grid_axis="y")
+            if plotted_any:
+                place_smart_legend(ax_cd, outside_threshold=4, fontsize=7.8)
+
+            # Panel B: Survivorship-free common-pair short-range STTC (or active Rg ratio) box+strip
+            metric_b = (
+                "common_pair_short_local_mean_sttc"
+                if "common_pair_short_local_mean_sttc" in plot_df.columns
+                and pd.to_numeric(plot_df["common_pair_short_local_mean_sttc"], errors="coerce").notna().any()
+                else (
+                    "short_local_mean_sttc"
+                    if "short_local_mean_sttc" in plot_df.columns
+                    and pd.to_numeric(plot_df["short_local_mean_sttc"], errors="coerce").notna().any()
+                    else "active_to_array_rg_ratio"
+                )
+            )
+            ylabel_b = (
+                "Common-Pair Local STTC (<150 µm)"
+                if metric_b == "common_pair_short_local_mean_sttc"
+                else (
+                    "Local STTC (<150 µm)"
+                    if metric_b == "short_local_mean_sttc"
+                    else "Active / Routed Array Radius Ratio"
+                )
+            )
+            groups_data_b: list[tuple[str, np.ndarray, str]] = []
+            phase_pal = build_cohort_palette(phases)
+            if len(strata) == 1:
+                for ph_name in phases[:6]:
+                    vals = pd.to_numeric(
+                        plot_df.loc[plot_df["analysis_label"].astype(str) == ph_name, metric_b],
+                        errors="coerce",
+                    ).to_numpy(float)
+                    groups_data_b.append((ph_name, vals, phase_pal[ph_name]))
+            else:
+                focus_ph = next(
+                    (p for p in phases if not p.strip().lower().startswith(("baseline", "settle"))),
+                    phases[0],
+                )
+                for s_name in strata:
+                    vals = pd.to_numeric(
+                        plot_df.loc[
+                            (plot_df[stratum_col].astype(str) == s_name)
+                            & (plot_df["analysis_label"].astype(str) == focus_ph),
+                            metric_b,
+                        ],
+                        errors="coerce",
+                    ).to_numpy(float)
+                    groups_data_b.append((s_name, vals, palette[s_name]))
+            _draw_box_strip(
+                ax_cp,
+                groups_data_b,
+                ylabel=ylabel_b,
+                title="B. Replicate Local Coupling Distribution",
+                zero_line=False,
+            )
+
+            fig.tight_layout(w_pad=2.4)
+            return save_publication_figure(fig, fig_dir, stem, dpi=300)
     except (ImportError, OSError, RuntimeError, ValueError):
         svg_path = fig_dir / f"{stem}.svg"
         svg_path.write_text(

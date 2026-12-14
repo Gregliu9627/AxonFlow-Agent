@@ -8,7 +8,7 @@ import tempfile
 import uuid
 from pathlib import Path
 
-__version__ = "2.0.7"
+__version__ = "2.0.8"
 
 SKILL_TARGET_SUBPATHS: dict[str, tuple[str, Path]] = {
     "antigravity": ("home", Path(".agents/skills/axonflow-agent")),
@@ -126,6 +126,8 @@ def install_skill(
             "sni_ketamine_rescue_screen.py",
             "sliding_window_pkpd.py",
             "spatial_distance_coupling.py",
+            "unified_cohort_comparison.py",
+            "publication_figure_atlas.py",
         ):
             pb_src = pkg_playbooks_dir / pb_name
             if pb_src.is_file():

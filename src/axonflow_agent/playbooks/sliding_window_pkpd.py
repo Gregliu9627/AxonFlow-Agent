@@ -419,6 +419,32 @@ def _summarize_entity_kinetics(
         first_window_start_rel_s=first_fin_start_rel_s,
     )
 
+    # Always-interpretable non-parametric PK/PD summaries alongside mono-exponential tau
+    early_onset_eff = float(eff[finite_idx[0]]) if len(finite_idx) >= 1 else float("nan")
+    drug_durs_min = (
+        pd.to_numeric(drug_sub["valid_duration_s"], errors="coerce").fillna(0.0).to_numpy(float) / 60.0
+        if "valid_duration_s" in drug_sub.columns
+        else np.full(len(eff), 0.5, dtype=float)
+    )
+    valid_auc_m = np.isfinite(eff) & np.isfinite(drug_durs_min) & (drug_durs_min > 0.0)
+    auc_eff_min = (
+        float(np.sum((eff[valid_auc_m] - y_pre) * drug_durs_min[valid_auc_m]))
+        if np.any(valid_auc_m)
+        else float("nan")
+    )
+    if np.isfinite(tau_exp):
+        kinetics_fit_status = "fitted_exponential"
+    elif len(finite_idx) < 3:
+        kinetics_fit_status = "insufficient_drug_bins"
+    elif not np.isfinite(ss_eff) or abs(ss_eff - y_pre) < 0.05:
+        kinetics_fit_status = "flat_or_small_shift"
+    elif float(first_fin_start_rel_s) > 1e-6 and abs(early_onset_eff - y_pre) >= 0.90 * abs(ss_eff - y_pre):
+        kinetics_fit_status = "left_censored_masked_gap"
+    elif abs(early_onset_eff - y_pre) >= 0.80 * abs(ss_eff - y_pre):
+        kinetics_fit_status = "rapid_step_within_first_bin"
+    else:
+        kinetics_fit_status = "non_exponential_or_noisy_trajectory"
+
     half_vals = eff[half_start:]
     half_vals = half_vals[np.isfinite(half_vals)]
     plateau_iqr = (
@@ -478,11 +504,14 @@ def _summarize_entity_kinetics(
     return {
         "baseline_mean_rate_hz": base_rate,
         "drug_steady_state_rate_hz": ss_rate,
+        "early_onset_effect_log2fc": early_onset_eff,
         "steady_state_effect_log2fc": ss_eff,
         "peak_signed_effect_log2fc": peak_signed,
+        "auc_effect_log2fc_min": auc_eff_min,
         "t50_onset_s": t50,
         "tau_exp_onset_s": tau_exp,
         "tau_exp_estimable": bool(np.isfinite(tau_exp)),
+        "kinetics_fit_status": kinetics_fit_status,
         "plateau_iqr_log2fc": plateau_iqr,
         "washout_recovery_fraction": recovery_frac,
     }
@@ -493,93 +522,151 @@ def _render_pkpd_figure(
     subject_timecourse: pd.DataFrame,
     *,
     effect_col: str,
+    subject_kinetics: pd.DataFrame | None = None,
 ) -> list[str]:
+    from maxone_mea.downstream.plotting import (
+        _draw_box_strip,
+        build_cohort_palette,
+        despine_axes,
+        place_smart_legend,
+        publication_style_context,
+        resolve_stratum_column,
+        save_publication_figure,
+    )
+
     fig_dir = out_dir / "figures"
     fig_dir.mkdir(parents=True, exist_ok=True)
-    saved: list[str] = []
     stem = "pkpd_sliding_timecourse"
     if subject_timecourse.empty or effect_col not in subject_timecourse.columns:
-        return saved
+        return []
 
     try:
-        import matplotlib
+        with publication_style_context():
+            import matplotlib.pyplot as plt
 
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
+            plot_df, stratum_col, strata = resolve_stratum_column(subject_timecourse)
+            palette = build_cohort_palette(strata)
 
-        fig, ax = plt.subplots(figsize=(7.6, 4.3), dpi=200)
-        palette = ["#1d4ed8", "#dc2626", "#059669", "#d97706", "#7c3aed", "#0f766e"]
-        plot_df = subject_timecourse.copy()
-        if (
-            "treatment_arm" in plot_df.columns
-            and plot_df["treatment_arm"].astype(str).nunique() > 1
-            and not (plot_df["treatment_arm"].astype(str) == plot_df["group"].astype(str)).all()
-        ):
-            plot_df["_plot_stratum"] = (
-                plot_df["group"].astype(str) + ":" + plot_df["treatment_arm"].astype(str)
+            fig, (ax_tc, ax_ss) = plt.subplots(
+                1,
+                2,
+                figsize=(12.0, 4.5),
+                gridspec_kw={"width_ratios": [1.45, 1.0]},
             )
-        else:
-            plot_df["_plot_stratum"] = plot_df["group"].astype(str)
-        groups = list(dict.fromkeys(plot_df["_plot_stratum"].astype(str)))
 
-        for g_idx, g_name in enumerate(groups):
-            color = palette[g_idx % len(palette)]
-            sub = plot_df.loc[plot_df["_plot_stratum"].astype(str) == g_name].sort_values(
-                "time_from_drug_onset_min"
+            # Subtle Drug / Washout epoch background shading on Panel A
+            if "pkpd_epoch" in plot_df.columns:
+                drug_t = pd.to_numeric(
+                    plot_df.loc[plot_df["pkpd_epoch"] == "drug", "time_from_drug_onset_min"],
+                    errors="coerce",
+                ).dropna()
+                wash_t = pd.to_numeric(
+                    plot_df.loc[plot_df["pkpd_epoch"] == "washout", "time_from_drug_onset_min"],
+                    errors="coerce",
+                ).dropna()
+                if not drug_t.empty:
+                    ax_tc.axvspan(float(drug_t.min()), float(drug_t.max()), color="#DBEAFE", alpha=0.35, zorder=0)
+                if not wash_t.empty:
+                    ax_tc.axvspan(float(wash_t.min()), float(wash_t.max()), color="#DCFCE7", alpha=0.35, zorder=0)
+                    ax_tc.axvline(float(wash_t.min()), color="#059669", linestyle=":", linewidth=1.1, zorder=2)
+
+            for g_name in strata:
+                color = palette[g_name]
+                sub = plot_df.loc[plot_df[stratum_col].astype(str) == g_name].sort_values(
+                    "time_from_drug_onset_min"
+                )
+                n_subj = int(sub["inference_unit_id"].nunique())
+                for _, u_grp in sub.groupby("inference_unit_id", sort=False):
+                    ax_tc.plot(
+                        u_grp["time_from_drug_onset_min"].to_numpy(float),
+                        u_grp[effect_col].to_numpy(float),
+                        color=color,
+                        alpha=0.22,
+                        linewidth=0.95,
+                    )
+
+                def _safe_q(s: pd.Series, q: float) -> float:
+                    vals = pd.to_numeric(s, errors="coerce").dropna().to_numpy(float)
+                    return float(np.percentile(vals, q)) if len(vals) else float("nan")
+
+                grouped = (
+                    sub.groupby("bin_rank", observed=True)
+                    .agg(
+                        t_min=("time_from_drug_onset_min", "median"),
+                        med=(effect_col, lambda s: _safe_q(s, 50)),
+                        q25=(effect_col, lambda s: _safe_q(s, 25)),
+                        q75=(effect_col, lambda s: _safe_q(s, 75)),
+                    )
+                    .dropna()
+                    .sort_values("t_min")
+                )
+                if not grouped.empty:
+                    ax_tc.plot(
+                        grouped["t_min"].to_numpy(float),
+                        grouped["med"].to_numpy(float),
+                        color=color,
+                        linewidth=2.3,
+                        label=f"{g_name} (n={n_subj})",
+                        zorder=4,
+                    )
+                    ax_tc.fill_between(
+                        grouped["t_min"].to_numpy(float),
+                        grouped["q25"].to_numpy(float),
+                        grouped["q75"].to_numpy(float),
+                        color=color,
+                        alpha=0.14,
+                        zorder=2,
+                    )
+            ax_tc.axvline(0.0, color="#0F172A", linestyle="--", linewidth=1.15, label="Drug Onset")
+            ax_tc.axhline(0.0, color="#64748B", linestyle=":", linewidth=1.0)
+            ax_tc.set_xlabel("Time from Drug Onset (min)")
+            ax_tc.set_ylabel("Firing Rate Shift (log2FC vs Baseline)")
+            ax_tc.set_title("A. Multi-Scale Sliding PK/PD Trajectory", pad=8)
+            despine_axes(ax_tc, grid_axis="y")
+            place_smart_legend(ax_tc, outside_threshold=5, fontsize=8.0)
+
+            # Panel B: Subject-level Steady-State Effect distribution (from kinetics or late drug bins)
+            groups_data_b: list[tuple[str, np.ndarray, str]] = []
+            if (
+                subject_kinetics is not None
+                and not subject_kinetics.empty
+                and "steady_state_effect_log2fc" in subject_kinetics.columns
+            ):
+                kin_plot, kin_stratum_col, _ = resolve_stratum_column(subject_kinetics)
+                for g_name in strata:
+                    vals = pd.to_numeric(
+                        kin_plot.loc[
+                            kin_plot[kin_stratum_col].astype(str) == g_name,
+                            "steady_state_effect_log2fc",
+                        ],
+                        errors="coerce",
+                    ).to_numpy(float)
+                    groups_data_b.append((g_name, vals, palette[g_name]))
+            else:
+                drug_sub = plot_df.loc[plot_df.get("pkpd_epoch", "") == "drug"]
+                if drug_sub.empty:
+                    drug_sub = plot_df
+                per_subj = (
+                    drug_sub.groupby([stratum_col, "inference_unit_id"], observed=True)[effect_col]
+                    .median()
+                    .reset_index()
+                )
+                for g_name in strata:
+                    vals = pd.to_numeric(
+                        per_subj.loc[per_subj[stratum_col].astype(str) == g_name, effect_col],
+                        errors="coerce",
+                    ).to_numpy(float)
+                    groups_data_b.append((g_name, vals, palette[g_name]))
+
+            _draw_box_strip(
+                ax_ss,
+                groups_data_b,
+                ylabel="Steady-State Shift (log2FC)",
+                title="B. Steady-State Drug Effect (Replicates)",
+                zero_line=True,
             )
-            for _, u_grp in sub.groupby("inference_unit_id", sort=False):
-                ax.plot(
-                    u_grp["time_from_drug_onset_min"].to_numpy(float),
-                    u_grp[effect_col].to_numpy(float),
-                    color=color,
-                    alpha=0.24,
-                    linewidth=1.0,
-                )
-
-            def _safe_q(s: pd.Series, q: float) -> float:
-                vals = pd.to_numeric(s, errors="coerce").dropna().to_numpy(float)
-                return float(np.percentile(vals, q)) if len(vals) else float("nan")
-
-            grouped = (
-                sub.groupby("bin_rank", observed=True)
-                .agg(
-                    t_min=("time_from_drug_onset_min", "median"),
-                    med=(effect_col, lambda s: _safe_q(s, 50)),
-                    q25=(effect_col, lambda s: _safe_q(s, 25)),
-                    q75=(effect_col, lambda s: _safe_q(s, 75)),
-                )
-                .dropna()
-                .sort_values("t_min")
-            )
-            if not grouped.empty:
-                ax.plot(
-                    grouped["t_min"].to_numpy(float),
-                    grouped["med"].to_numpy(float),
-                    color=color,
-                    linewidth=2.4,
-                    label=f"{g_name} (median ± IQR)",
-                )
-                ax.fill_between(
-                    grouped["t_min"].to_numpy(float),
-                    grouped["q25"].to_numpy(float),
-                    grouped["q75"].to_numpy(float),
-                    color=color,
-                    alpha=0.14,
-                )
-        ax.axvline(0.0, color="#0f172a", linestyle="--", linewidth=1.2, label="Drug Onset")
-        ax.axhline(0.0, color="#64748b", linestyle=":", linewidth=1.0)
-        ax.set_xlabel("Time from Drug Onset (min)")
-        ax.set_ylabel("Firing Rate Shift (log2FC vs Baseline)")
-        ax.set_title("Multi-Scale Sliding PK/PD Trajectory", fontsize=11, fontweight="bold")
-        ax.grid(True, linestyle="--", alpha=0.35)
-        ax.legend(frameon=False, fontsize=8.5)
-        fig.tight_layout()
-        for ext in ("svg", "png"):
-            p = fig_dir / f"{stem}.{ext}"
-            fig.savefig(p)
-            saved.append(str(p))
-        plt.close(fig)
-        return saved
+            fig.tight_layout(w_pad=2.2)
+            return save_publication_figure(fig, fig_dir, stem, dpi=300)
     except (ImportError, OSError, RuntimeError, ValueError):
         svg_path = fig_dir / f"{stem}.svg"
         svg_path.write_text(
@@ -815,7 +902,8 @@ def _measure_recording_sliding_windows(
     if len(distinct_drug_phases) > 1:
         raise ValueError(
             f"Recording {rec_id!r} has multiple distinct drug phases {distinct_drug_phases} "
-            "(would conflate multi-dose PK/PD kinetics); pass --drug-phase to isolate one dose per recording."
+            "(would conflate multi-dose PK/PD kinetics); pass --drug-phase <phase> to isolate one dose "
+            "or --drug-phase all to analyze every dose phase separately."
         )
     if not win_tables:
         return None, rec_base_rows, None, None, [], rec_dup_keys
@@ -1474,6 +1562,65 @@ def run_sliding_window_pkpd(
         if isinstance(bundle_or_derivatives, CanonicalMEABundle)
         else load_canonical_bundle(bundle_or_derivatives, verify_hashes=True)
     )
+    # Multi-dose convenience mode: `--drug-phase all` analyzes every distinct drug phase cleanly
+    if drug_phase is not None and drug_phase.lower() == "all":
+        ev_all_d = bundle.events.copy()
+        if "phase" not in ev_all_d.columns:
+            ev_all_d["phase"] = ev_all_d["condition"]
+        if "role" not in ev_all_d.columns:
+            ev_all_d["role"] = ""
+        drug_phases_found: list[str] = []
+        for er in ev_all_d.sort_values("start_s").itertuples(index=False):
+            ph_s = _clean_text(er.phase) or _clean_text(er.condition)
+            rl_s = _clean_text(er.role)
+            if _is_drug_window(pd.Series({"role": rl_s, "phase": ph_s})) and ph_s not in drug_phases_found:
+                drug_phases_found.append(ph_s)
+        if not drug_phases_found:
+            raise ValueError("No drug phases discovered for `--drug-phase all`.")
+        if len(drug_phases_found) == 1:
+            drug_phase = drug_phases_found[0]
+        else:
+            out_root = _validate_safe_output_dir(output_dir, bundle.derivatives)
+            out_root.mkdir(parents=True, exist_ok=True)
+            per_phase_res: dict[str, Any] = {}
+            kin_parts: list[pd.DataFrame] = []
+            for d_ph in drug_phases_found:
+                safe_ph = "".join(ch if ch.isalnum() or ch in "._-+" else "_" for ch in d_ph)
+                sub_out = out_root / f"phase_{safe_ph}"
+                r_p = run_sliding_window_pkpd(
+                    bundle,
+                    sub_out,
+                    window_s=window_s,
+                    step_s=step_s,
+                    min_valid_fraction=min_valid_fraction,
+                    detrend_method=detrend_method,
+                    vehicle_arm=vehicle_arm,
+                    drug_phase=d_ph,
+                    quality_tiers=quality_tiers,
+                    minimum_n_for_test=minimum_n_for_test,
+                )
+                per_phase_res[d_ph] = r_p
+                sk_p = pd.read_parquet(sub_out / "subject_pkpd_kinetics.parquet")
+                sk_p.insert(0, "drug_phase_tested", d_ph)
+                kin_parts.append(sk_p)
+            combined_kin = _safe_concat(kin_parts)
+            _write_pair(out_root, "multi_phase_subject_pkpd_kinetics", combined_kin)
+            (out_root / "report.md").write_text(
+                "# Multi-Phase Sliding-Window PK/PD Summary (`--drug-phase all`)\n\n"
+                + f"- Drug phases analyzed separately: `{drug_phases_found}`\n\n"
+                + "```text\n"
+                + combined_kin.to_string(index=False)
+                + "\n```\n",
+                encoding="utf-8",
+            )
+            return {
+                "playbook": "sliding_window_pkpd",
+                "mode": "multi_phase_all",
+                "output_dir": str(out_root),
+                "drug_phases_analyzed": drug_phases_found,
+                "per_phase_results": per_phase_res,
+            }
+
     out = _validate_safe_output_dir(output_dir, bundle.derivatives)
     out.parent.mkdir(parents=True, exist_ok=True)
     stage_dir = Path(tempfile.mkdtemp(prefix=f".{out.name}.staging_", dir=str(out.parent)))
@@ -1582,7 +1729,9 @@ def run_sliding_window_pkpd(
         if not contrast_df.empty:
             _write_pair(stage_dir, "subject_pkpd_contrasts", contrast_df)
 
-        raw_figures = _render_pkpd_figure(stage_dir, subject_timecourse, effect_col=effect_col)
+        raw_figures = _render_pkpd_figure(
+            stage_dir, subject_timecourse, effect_col=effect_col, subject_kinetics=subject_kinetics
+        )
         figures = [str(p).replace(str(stage_dir), str(out)) for p in raw_figures]
         expected_subject_stage_pairs = {
             str(subj): sorted(set(s_grp["analysis_label"].astype(str)))

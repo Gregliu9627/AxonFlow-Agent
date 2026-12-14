@@ -1,10 +1,10 @@
 # AxonFlow-Agent
 
-**Version 2.0.7** · Companion AI Research Agent for [AxonFlow](https://github.com/Gregliu9627/AxonFlow) (`axonflow-mea==2.0.7`) · [Output Files & Custom Downstream Guide](https://github.com/Gregliu9627/AxonFlow/blob/main/docs/OUTPUT_DATA_GUIDE.md)
+**Version 2.0.8** · Companion AI Research Agent for [AxonFlow](https://github.com/Gregliu9627/AxonFlow) (`axonflow-mea==2.0.8`) · [Output Files & Custom Downstream Guide](https://github.com/Gregliu9627/AxonFlow/blob/main/docs/OUTPUT_DATA_GUIDE.md)
 
 `AxonFlow-Agent` is a general-purpose **AI Research Agent Skill and guardrailed downstream analysis playbook package** (PyPI: `axonflow-agent`) for high-density microelectrode array (HD-MEA) electrophysiology, featuring full built-in support for MaxWell MaxOne/MaxTwo recordings and platform extensibility via SpikeInterface.
 
-Simply open your preferred AI chat client, point to your local folder of raw `.h5` recordings, and describe your experimental design. The agent orchestrates the version-locked scientific core [`AxonFlow`](https://github.com/Gregliu9627/AxonFlow) (`axonflow-mea==2.0.7`) from protocol verification, QC/drift diagnostics, and full-recording spike sorting through bespoke downstream statistical modeling and publication-ready Methods drafts — **automatically pausing at the mandatory human waveform curation gate** until you inspect units in the browser and return the signed review CSV.
+Simply open your preferred AI chat client, point to your local folder of raw `.h5` recordings, and describe your experimental design. The agent orchestrates the version-locked scientific core [`AxonFlow`](https://github.com/Gregliu9627/AxonFlow) (`axonflow-mea==2.0.8`) from protocol verification, QC/drift diagnostics, and full-recording spike sorting through methodology-locked multi-group comparisons, 300-DPI publication figure atlases, and publication-ready Methods drafts — **automatically pausing at the mandatory human waveform curation gate** until you inspect units in the browser and return the signed review CSV.
 
 ---
 
@@ -15,7 +15,8 @@ Simply open your preferred AI chat client, point to your local folder of raw `.h
 Download: [High-Res PNG (6960 × 6840)](https://github.com/Gregliu9627/AxonFlow-Agent/blob/main/assets/workflow_overview.png) · [Editable SVG](https://github.com/Gregliu9627/AxonFlow-Agent/blob/main/assets/workflow_overview.svg) · [Vector PDF](https://github.com/Gregliu9627/AxonFlow-Agent/blob/main/assets/workflow_overview.pdf)
 
 ### Core Scientific Guardrails (Non-Bypassable)
-- **Zero Algorithm Fork**: All filtering, closed-loop bad-channel demotion, artifact masking, stimulus blanking, and spike sorting execute locally via the shared core `axonflow-mea==2.0.7`, remaining bit-identical to human-run `AxonFlow` CLI sessions.
+- **Zero Algorithm Fork**: All filtering, closed-loop bad-channel demotion, artifact masking, stimulus blanking, and spike sorting execute locally via the shared core `axonflow-mea==2.0.8`, remaining bit-identical to human-run `AxonFlow` CLI sessions.
+- **Unified Methodology Lock & Visual Self-Inspection Gate (`v2.0.8`)**: Preflight inspection (`axonflow-agent inspect`), single-contract cross-group comparisons (`axonflow-agent compare` → `comparison_methodology_lock.json`), 4-figure 300-DPI Okabe-Ito publication atlases (`axonflow-agent plot-atlas`), and mandatory visual inspection of every rendered `.png` eliminate inconsistent cross-group statistics and broken first-pass figures.
 - **Mandatory Human Waveform Review Halt**: At `spike_waveform_review.html`, both the skill protocol ([`SKILL.md`](https://github.com/Gregliu9627/AxonFlow-Agent/blob/main/SKILL.md)) and the underlying core refuse to proceed until a researcher reviews candidate units and supplies the SHA-256-fingerprinted review CSV.
 - **Biological Replication & Valid-Time Rigor**: Strictly separates independent animals/slices (`subject_id`) from neurons and electrodes (blocking pseudoreplication), divides all firing rates by mask- and pulse-blank-adjusted `valid_duration_s`, and preserves complete zero-firing rectangular unit grids.
 - **100% Local Data Processing**: Raw `.raw.h5` recordings stay strictly on your local workstation or lab GPU server and are never uploaded to cloud models.
@@ -36,8 +37,8 @@ Download: [High-Res PNG (6960 × 6840)](https://github.com/Gregliu9627/AxonFlow-
 
 ### Option A (Recommended): Install from PyPI and deploy the Skill
 ```bash
-# 1) Install the version-locked computation core and companion Agent package (CLI + 3 playbooks)
-pip install "axonflow-mea[sorting]==2.0.7" "axonflow-agent==2.0.7"
+# 1) Install the version-locked computation core and companion Agent package (CLI + 5 playbooks)
+pip install "axonflow-mea[sorting]==2.0.8" "axonflow-agent==2.0.8"
 
 # 2) Deploy the bundled Skill into your AI client's skills directory
 #    (supported targets: antigravity / claude / codex / cursor)
@@ -54,12 +55,12 @@ axonflow-agent list-playbooks
 mea doctor --dir .
 ```
 
-> After installation, `axonflow-mea`, `axonflow`, and `mea` are equivalent upstream CLI entry points; `axonflow-agent` provides `install-skill`, `doctor`, `list-playbooks`, `validate`, `rescue-screen`, `sliding-pkpd`, and `spatial-coupling`.
+> After installation, `axonflow-mea`, `axonflow`, and `mea` are equivalent upstream CLI entry points; `axonflow-agent` provides `install-skill`, `doctor`, `list-playbooks`, `inspect`, `compare`, `plot-atlas`, `validate`, `rescue-screen`, `sliding-pkpd`, and `spatial-coupling`.
 
 ### Option B: Clone directly from Git into your AI Skills directory
 ```bash
 # Step 1: Install the locked AxonFlow core
-pip install "axonflow-mea[sorting]==2.0.7" "matplotlib>=3.8"
+pip install "axonflow-mea[sorting]==2.0.8" "matplotlib>=3.8"
 
 # Step 2: Clone into the skills directory for your AI client
 # Antigravity / generic Agents (recommended default path)
@@ -102,6 +103,16 @@ Once a project has a locked `PROJECT/derivatives/bundle_lock.json`, you can exec
 
 ```bash
 # Option 1: Unified CLI installed from PyPI
+axonflow-agent inspect --derivatives PROJECT/derivatives
+
+axonflow-agent compare \
+  --derivatives PROJECT/derivatives \
+  --output-dir PROJECT/custom_analysis/unified_comparison
+
+axonflow-agent plot-atlas \
+  --derivatives PROJECT/derivatives \
+  --output-dir PROJECT/custom_analysis/publication_atlas
+
 axonflow-agent sliding-pkpd \
   --derivatives PROJECT/derivatives \
   --output-dir PROJECT/custom_analysis/pkpd \
@@ -116,7 +127,7 @@ axonflow-agent rescue-screen \
   --output-dir PROJECT/custom_analysis/rescue_screen
 
 axonflow-agent validate \
-  PROJECT/custom_analysis/pkpd \
+  PROJECT/custom_analysis/unified_comparison \
   --bundle PROJECT/derivatives
 ```
 
@@ -146,12 +157,12 @@ python "$SKILL_DIR/scripts/validate_custom_analysis.py" \
 
 ## 6. Repository Structure
 
-- [`pyproject.toml`](https://github.com/Gregliu9627/AxonFlow-Agent/blob/main/pyproject.toml) — PyPI package metadata (`axonflow-agent==2.0.7`, pinning `axonflow-mea==2.0.7`)
-- [`src/axonflow_agent/`](https://github.com/Gregliu9627/AxonFlow-Agent/tree/main/src/axonflow_agent) — Python package, CLI (`install-skill` / `doctor` / `validate` / Playbooks), Zero-Fork validator entry point, and bundled `skill_data/`
-- [`SKILL.md`](https://github.com/Gregliu9627/AxonFlow-Agent/blob/main/SKILL.md) — AI orchestration protocol and 4 mandatory scientific safety gates
+- [`pyproject.toml`](https://github.com/Gregliu9627/AxonFlow-Agent/blob/main/pyproject.toml) — PyPI package metadata (`axonflow-agent==2.0.8`, pinning `axonflow-mea==2.0.8`)
+- [`src/axonflow_agent/`](https://github.com/Gregliu9627/AxonFlow-Agent/tree/main/src/axonflow_agent) — Python package, CLI (`install-skill` / `doctor` / `inspect` / `compare` / `plot-atlas` / `validate` / Playbooks), Zero-Fork validator entry point, and bundled `skill_data/`
+- [`SKILL.md`](https://github.com/Gregliu9627/AxonFlow-Agent/blob/main/SKILL.md) — AI orchestration protocol and 5 mandatory scientific & visual self-inspection gates
 - [`agents/openai.yaml`](https://github.com/Gregliu9627/AxonFlow-Agent/blob/main/agents/openai.yaml) — Agent discovery metadata and default prompt
 - [`references/`](https://github.com/Gregliu9627/AxonFlow-Agent/tree/main/references) — 7 on-demand technical reference guides (QC & drift, stimulation & High-K+ challenges, LFP hardware gating, downstream primitive API, drug-rescue modeling, phenotype signatures, SUA taxonomy & publication figures)
-- [`playbooks/`](https://github.com/Gregliu9627/AxonFlow-Agent/tree/main/playbooks) — 3 regression-tested advanced downstream playbooks (Zero-Fork compatibility shims)
+- [`playbooks/`](https://github.com/Gregliu9627/AxonFlow-Agent/tree/main/playbooks) — 5 regression-tested advanced downstream playbooks (Zero-Fork compatibility shims)
 - [`scripts/validate_custom_analysis.py`](https://github.com/Gregliu9627/AxonFlow-Agent/blob/main/scripts/validate_custom_analysis.py) — Automated statistical and provenance exit-contract validator
-- [`requirements.txt`](https://github.com/Gregliu9627/AxonFlow-Agent/blob/main/requirements.txt) — Pins `axonflow-mea==2.0.7` and `matplotlib>=3.8`
+- [`requirements.txt`](https://github.com/Gregliu9627/AxonFlow-Agent/blob/main/requirements.txt) — Pins `axonflow-mea==2.0.8` and `matplotlib>=3.8`
 - [`tests/`](https://github.com/Gregliu9627/AxonFlow-Agent/tree/main/tests) — End-to-end playbook, negative-control validator, packaging metadata, and cross-repo parity regression tests

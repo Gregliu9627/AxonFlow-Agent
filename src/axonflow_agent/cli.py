@@ -18,9 +18,11 @@ from . import (
     resolve_skill_destination,
 )
 from .playbooks import (
+    publication_figure_atlas,
     sliding_window_pkpd,
     sni_ketamine_rescue_screen,
     spatial_distance_coupling,
+    unified_cohort_comparison,
 )
 from .validator import validate_custom_analysis_dir
 
@@ -135,6 +137,30 @@ _PLAYBOOK_CATALOG: list[dict[str, Any]] = [
             "pairwise_distance_sttc_edges.parquet",
             "recording_spatial_coupling_summary.parquet",
             "subject_spatial_coupling_contrasts.parquet",
+            "report.md",
+        ],
+    },
+    {
+        "cli_command": "axonflow-agent compare",
+        "script": "playbooks/unified_cohort_comparison.py",
+        "title": "Playbook 4: Unified Methodology-Locked Multi-Group / Multi-Arm Comparison",
+        "primary_outputs": [
+            "unified_subject_summary.parquet",
+            "within_group_phase_contrasts.parquet",
+            "between_group_contrasts.parquet",
+            "comparison_methodology_lock.json",
+            "report.md",
+        ],
+    },
+    {
+        "cli_command": "axonflow-agent plot-atlas",
+        "script": "playbooks/publication_figure_atlas.py",
+        "title": "Playbook 5: 4-Figure Publication Electrophysiology Atlas (300 DPI PNG + SVG)",
+        "primary_outputs": [
+            "atlas_unit_event_features.parquet",
+            "atlas_subject_phase_summary.parquet",
+            "figures/fig1_cohort_raster_and_psth.png",
+            "figures/fig3_unified_group_comparison.png",
             "report.md",
         ],
     },
@@ -439,6 +465,138 @@ def spatial_coupling_command(
     ]
     try:
         rc = spatial_distance_coupling.main(argv)
+    except (FileNotFoundError, ValueError, RuntimeError, OSError, KeyError) as exc:
+        typer.secho(f"Error: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from exc
+    raise typer.Exit(code=rc)
+
+
+@app.command("inspect")
+def inspect_command(
+    derivatives: Annotated[
+        Path,
+        typer.Option("--derivatives", help="Path to project derivatives/ directory."),
+    ],
+    quality_tiers: Annotated[str, typer.Option("--quality-tiers")] = "SUA_strict,SUA_lenient",
+    as_json: Annotated[
+        bool,
+        typer.Option("--json/--no-json", help="Emit preflight feasibility report as JSON."),
+    ] = False,
+) -> None:
+    """Inspect a bundle's groups, replicate counts N, phases, SUA/LFP readiness, and pre-filled commands."""
+    from maxone_mea.downstream import (
+        format_bundle_inspection_markdown,
+        inspect_bundle_capabilities,
+    )
+
+    tiers = tuple(t.strip() for t in str(quality_tiers).split(",") if t.strip())
+    try:
+        report = inspect_bundle_capabilities(derivatives, quality_tiers=tiers)
+    except (FileNotFoundError, ValueError, RuntimeError, OSError, KeyError) as exc:
+        typer.secho(f"Error: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from exc
+    if as_json:
+        typer.echo(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        typer.echo(format_bundle_inspection_markdown(report))
+
+
+@app.command("compare")
+def compare_command(
+    derivatives: Annotated[
+        Path,
+        typer.Option("--derivatives", help="Path to locked project derivatives/ directory."),
+    ],
+    output_dir: Annotated[
+        Path,
+        typer.Option("--output-dir", "-o", help="Output directory for unified comparison tables and figures."),
+    ],
+    reducer: Annotated[str, typer.Option("--reducer", help="Unit-to-subject reducer: median | mean.")] = "median",
+    baseline_transform: Annotated[
+        str, typer.Option("--baseline-transform", help="Primary baseline transform: log2fc | delta | raw.")
+    ] = "log2fc",
+    detrend_method: Annotated[
+        str,
+        typer.Option("--detrend-method", help="Rundown detrending: none | baseline_washout_linear | vehicle_cohort_curve."),
+    ] = "none",
+    arm_column: Annotated[str, typer.Option("--arm-column")] = "treatment_arm",
+    vehicle_arm: Annotated[str, typer.Option("--vehicle-arm")] = "Vehicle",
+    between_group_policy: Annotated[
+        str,
+        typer.Option(
+            "--between-group-policy",
+            help="Uniform between-group test policy: uniform_auto | independent_mannwhitney | paired_wilcoxon.",
+        ),
+    ] = "uniform_auto",
+    quality_tiers: Annotated[str, typer.Option("--quality-tiers")] = "SUA_strict,SUA_lenient",
+    minimum_n_for_test: Annotated[int, typer.Option("--minimum-n-for-test")] = 6,
+) -> None:
+    """Run Playbook 4: Unified Methodology-Locked Multi-Group / Multi-Arm Comparison."""
+    argv = [
+        "--derivatives",
+        str(derivatives),
+        "--output-dir",
+        str(output_dir),
+        "--reducer",
+        reducer,
+        "--baseline-transform",
+        baseline_transform,
+        "--detrend-method",
+        detrend_method,
+        "--arm-column",
+        arm_column,
+        "--vehicle-arm",
+        vehicle_arm,
+        "--between-group-policy",
+        between_group_policy,
+        "--quality-tiers",
+        quality_tiers,
+        "--minimum-n-for-test",
+        str(minimum_n_for_test),
+    ]
+    try:
+        rc = unified_cohort_comparison.main(argv)
+    except (FileNotFoundError, ValueError, RuntimeError, OSError, KeyError) as exc:
+        typer.secho(f"Error: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from exc
+    raise typer.Exit(code=rc)
+
+
+@app.command("plot-atlas")
+def plot_atlas_command(
+    derivatives: Annotated[
+        Path,
+        typer.Option("--derivatives", help="Path to locked project derivatives/ directory."),
+    ],
+    output_dir: Annotated[
+        Path,
+        typer.Option("--output-dir", "-o", help="Output directory for 4-figure publication atlas."),
+    ],
+    recording_id: Annotated[
+        str | None,
+        typer.Option("--recording-id", help="Optional representative recording for Raster+PSTH panel."),
+    ] = None,
+    psth_bin_s: Annotated[float, typer.Option("--psth-bin-s")] = 10.0,
+    quality_tiers: Annotated[str, typer.Option("--quality-tiers")] = "SUA_strict,SUA_lenient",
+    minimum_n_for_test: Annotated[int, typer.Option("--minimum-n-for-test")] = 6,
+) -> None:
+    """Run Playbook 5: 4-Figure 300-DPI Publication Electrophysiology Atlas."""
+    argv = [
+        "--derivatives",
+        str(derivatives),
+        "--output-dir",
+        str(output_dir),
+        "--psth-bin-s",
+        str(psth_bin_s),
+        "--quality-tiers",
+        quality_tiers,
+        "--minimum-n-for-test",
+        str(minimum_n_for_test),
+    ]
+    if recording_id is not None:
+        argv.extend(["--recording-id", recording_id])
+    try:
+        rc = publication_figure_atlas.main(argv)
     except (FileNotFoundError, ValueError, RuntimeError, OSError, KeyError) as exc:
         typer.secho(f"Error: {exc}", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=1) from exc

@@ -34,7 +34,7 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Bio-Informatics",
 ]
 dependencies = [
-    "axonflow-mea==2.0.7",
+    "axonflow-mea==2.0.8",
     "matplotlib>=3.8",
     "click>=8.2",
     "typer>=0.12",

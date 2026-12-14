@@ -335,86 +335,121 @@ def _render_rescue_figure(
     *,
     arm_column: str,
 ) -> list[str]:
+    from maxone_mea.downstream.plotting import (
+        _draw_box_strip,
+        build_cohort_palette,
+        despine_axes,
+        publication_style_context,
+        save_publication_figure,
+    )
+
     fig_dir = out_dir / "figures"
     fig_dir.mkdir(parents=True, exist_ok=True)
-    saved: list[str] = []
     stem = "rescue_screening_summary"
     if scores_df.empty:
-        return saved
+        return []
 
     try:
-        import matplotlib
+        with publication_style_context():
+            import matplotlib.pyplot as plt
 
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
+            fig, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(13.6, 4.4))
+            scores_plot = scores_df.copy()
+            scores_plot["cohort_arm"] = (
+                scores_plot["group"].astype(str) + " · " + scores_plot[arm_column].astype(str)
+            )
+            cohorts = sorted(dict.fromkeys(scores_plot["cohort_arm"]))
+            palette = build_cohort_palette(cohorts)
 
-        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.5, 4.4), dpi=200)
-        palette = ["#1d4ed8", "#059669", "#dc2626", "#d97706", "#7c3aed", "#0f766e"]
-
-        # Panel A: Pre -> Post Disease Phenotype Probability by Group:Arm
-        scores_plot = scores_df.copy()
-        scores_plot["cohort_arm"] = (
-            scores_plot["group"].astype(str) + ":" + scores_plot[arm_column].astype(str)
-        )
-        cohorts = list(dict.fromkeys(scores_plot["cohort_arm"]))
-        for idx, label in enumerate(cohorts):
-            color = palette[idx % len(palette)]
-            sub = scores_plot.loc[scores_plot["cohort_arm"] == label]
-            for _, row in sub.iterrows():
+            # Panel A: Pre -> Post Disease Phenotype Probability by Group · Arm
+            for label in cohorts:
+                color = palette[label]
+                sub = scores_plot.loc[scores_plot["cohort_arm"] == label]
+                for _, row in sub.iterrows():
+                    ax1.plot(
+                        [0, 1],
+                        [float(row["disease_score_pre"]), float(row["disease_score_post"])],
+                        color=color,
+                        alpha=0.28,
+                        linewidth=1.0,
+                        marker="o",
+                        markersize=3.2,
+                    )
                 ax1.plot(
                     [0, 1],
-                    [float(row["disease_score_pre"]), float(row["disease_score_post"])],
+                    [
+                        float(sub["disease_score_pre"].median()),
+                        float(sub["disease_score_post"].median()),
+                    ],
                     color=color,
-                    alpha=0.28,
-                    linewidth=1.1,
-                    marker="o",
-                    markersize=3.5,
+                    linewidth=2.3,
+                    marker="s",
+                    markersize=5.0,
+                    label=f"{label} (n={len(sub)})",
+                    zorder=4,
                 )
-            ax1.plot(
-                [0, 1],
-                [
-                    float(sub["disease_score_pre"].median()),
-                    float(sub["disease_score_post"].median()),
-                ],
-                color=color,
-                linewidth=2.5,
-                marker="s",
-                label=f"{label} (n={len(sub)})",
-            )
-        ax1.set_xticks([0, 1])
-        ax1.set_xticklabels(["Baseline", "Post-Treatment"])
-        ax1.set_ylim(-0.05, 1.05)
-        ax1.set_ylabel("P(Disease Phenotype)")
-        ax1.set_title("A. Disease-Axis Trajectory (No Post Leakage)", fontsize=10.5, fontweight="bold")
-        ax1.grid(axis="y", linestyle="--", alpha=0.35)
-        ax1.legend(frameon=False, fontsize=8)
+            ax1.set_xticks([0, 1])
+            ax1.set_xticklabels(["Baseline", "Post-Treatment"])
+            ax1.set_ylim(-0.05, 1.06)
+            ax1.set_ylabel("P(Disease Phenotype)")
+            ax1.set_title("A. Disease-Axis Trajectory", pad=8)
+            despine_axes(ax1, grid_axis="y")
 
-        # Panel B: Raw Rescue Score vs Neurotoxicity/Silencing Penalty
-        for idx, label in enumerate(cohorts):
-            color = palette[idx % len(palette)]
-            sub = scores_plot.loc[scores_plot["cohort_arm"] == label]
-            ax2.scatter(
-                sub["P_abnormal"].to_numpy(float),
-                sub["rescue_score_raw"].to_numpy(float),
-                color=color,
-                s=46,
-                alpha=0.82,
-                label=label,
+            # Panel B: Compound Rescue Score Box + Individual Replicate Strip
+            groups_data = [
+                (
+                    label,
+                    pd.to_numeric(
+                        scores_plot.loc[scores_plot["cohort_arm"] == label, "rescue_score_raw"],
+                        errors="coerce",
+                    ).to_numpy(float),
+                    palette[label],
+                )
+                for label in cohorts
+            ]
+            _draw_box_strip(
+                ax2,
+                groups_data,
+                ylabel="Composite Rescue Score (Raw)",
+                title="B. Arm Rescue Distribution",
+                zero_line=True,
             )
-        ax2.axhline(0.0, color="#64748b", linestyle=":", linewidth=1.1)
-        ax2.axvline(0.0, color="#64748b", linestyle=":", linewidth=1.1)
-        ax2.set_xlabel("Abnormal / Silencing Penalty (P_abnormal)")
-        ax2.set_ylabel("Composite Rescue Score (Raw)")
-        ax2.set_title("B. Rescue Score vs Toxicity Penalty", fontsize=10.5, fontweight="bold")
-        ax2.grid(True, linestyle="--", alpha=0.35)
 
-        fig.tight_layout()
-        for ext in ("svg", "png"):
-            p = fig_dir / f"{stem}.{ext}"
-            fig.savefig(p)
-            saved.append(str(p))
-        plt.close(fig)
-        return saved
+            # Panel C: Raw Rescue Score vs Neurotoxicity/Silencing Penalty Quadrant
+            for label in cohorts:
+                color = palette[label]
+                sub = scores_plot.loc[scores_plot["cohort_arm"] == label]
+                ax3.scatter(
+                    pd.to_numeric(sub["P_abnormal"], errors="coerce").to_numpy(float),
+                    pd.to_numeric(sub["rescue_score_raw"], errors="coerce").to_numpy(float),
+                    color=color,
+                    edgecolors="white",
+                    linewidths=0.65,
+                    s=48,
+                    alpha=0.88,
+                    label=f"{label} (n={len(sub)})",
+                )
+            ax3.axhline(0.0, color="#64748B", linestyle=":", linewidth=1.0)
+            ax3.axvline(0.0, color="#64748B", linestyle=":", linewidth=1.0)
+            ax3.set_xlabel("Abnormal / Silencing Penalty (P_abnormal)")
+            ax3.set_ylabel("Composite Rescue Score (Raw)")
+            ax3.set_title("C. Efficacy vs Toxicity Penalty", pad=8)
+            despine_axes(ax3, grid_axis="both")
+
+            handles_leg, labels_leg = ax1.get_legend_handles_labels()
+            if handles_leg:
+                fig.legend(
+                    handles_leg,
+                    labels_leg,
+                    loc="upper center",
+                    bbox_to_anchor=(0.5, 1.04),
+                    ncol=min(4, len(handles_leg)),
+                    frameon=False,
+                    fontsize=8.6,
+                )
+
+            fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.92), w_pad=2.2)
+            return save_publication_figure(fig, fig_dir, stem, dpi=300)
     except (ImportError, OSError, RuntimeError, ValueError):
         svg_path = fig_dir / f"{stem}.svg"
         svg_path.write_text(
@@ -584,7 +619,7 @@ def _audit_post_treatment_events(
             detail_parts.append(f"0 matching post_treatment events in recordings {missing_post_recs}")
         if multi_post_recs:
             detail_parts.append(
-                f"multiple post_treatment events per recording (would conflate doses; pass --post-phase): "
+                f"multiple post_treatment events per recording (would conflate doses; pass --post-phase <phase> or --post-phase all): "
                 f"{multi_post_recs}"
             )
         raise ValueError(
@@ -695,7 +730,7 @@ def _select_baseline_features_and_rank_compounds(
     disease_group: str,
     arm_column: str,
     vehicle_arm: str,
-    reference_rescue_arm: str,
+    reference_rescue_arm: str | None,
     silence_floor_fraction_of_healthy: float,
     hypersynchrony_z_max: float,
     weights: tuple[float, float, float, float],
@@ -988,6 +1023,126 @@ def run_sni_ketamine_rescue_screen(
         if isinstance(bundle_or_derivatives, CanonicalMEABundle)
         else load_canonical_bundle(bundle_or_derivatives, verify_hashes=True)
     )
+
+    # Flexible cohort resolution: auto-detect healthy/disease/vehicle/reference names when
+    # defaults ("Sham"/"SNI"/"Vehicle"/"Ketamine") or "auto"/"none" are used on non-SNI cohorts.
+    from maxone_mea.downstream.preflight import (
+        _detect_healthy_and_disease_groups,
+        _detect_vehicle_and_reference_arms,
+    )
+
+    avail_groups = sorted({str(g).strip() for g in bundle.recordings["group"].dropna() if str(g).strip()})
+    avail_arms = (
+        sorted({str(a).strip() for a in bundle.recordings[arm_column].dropna() if str(a).strip()})
+        if arm_column in bundle.recordings.columns
+        else []
+    )
+    auto_h, auto_d = _detect_healthy_and_disease_groups(avail_groups)
+    auto_v, auto_ref = _detect_vehicle_and_reference_arms(avail_arms)
+
+    if str(healthy_group).strip().lower() == "auto" or (
+        healthy_group == "Sham" and "Sham" not in avail_groups and auto_h is not None
+    ):
+        healthy_group = auto_h
+    if str(disease_group).strip().lower() == "auto" or (
+        disease_group == "SNI" and "SNI" not in avail_groups and auto_d is not None
+    ):
+        disease_group = auto_d
+    if str(vehicle_arm).strip().lower() == "auto" or (
+        vehicle_arm == "Vehicle" and avail_arms and "Vehicle" not in avail_arms and auto_v is not None
+    ):
+        vehicle_arm = auto_v
+
+    ref_raw = str(reference_rescue_arm or "").strip()
+    ref_resolved: str | None
+    if ref_raw.lower() in {"", "none", "null"}:
+        ref_resolved = None
+    elif ref_raw.lower() == "auto" or (ref_raw == "Ketamine" and avail_arms and "Ketamine" not in avail_arms):
+        ref_resolved = auto_ref
+    else:
+        ref_resolved = ref_raw
+
+    if ref_resolved is None and weights[2] > 0.0:
+        w12 = weights[0] + weights[1]
+        if w12 > 0.0:
+            scale_12 = (w12 + weights[2]) / w12
+            weights = (weights[0] * scale_12, weights[1] * scale_12, 0.0, weights[3])
+        else:
+            weights = (0.5, 0.5, 0.0, weights[3])
+
+    # Multi-dose convenience mode: `--post-phase all` runs every distinct drug phase cleanly
+    if post_phase is not None and post_phase.lower() == "all":
+        anchor_all = BaselineAnchor.from_events(
+            bundle.events,
+            explicit_baseline_phases=[baseline_phase] if baseline_phase else None,
+        )
+        b_keys_all = set(
+            zip(
+                anchor_all.baseline_events["recording_id"].astype(str),
+                anchor_all.baseline_events["event_id"].astype(str),
+            )
+        )
+        ev_scan = bundle.events.copy()
+        if "phase" not in ev_scan.columns:
+            ev_scan["phase"] = ev_scan["condition"]
+        cand_phases: list[str] = []
+        for _, er in ev_scan.sort_values("start_s").iterrows():
+            st_lbl = _canonical_stage_label(er, b_keys_all, baseline_phase, None)
+            if st_lbl == "post_treatment":
+                ph_v = _clean_text(er.get("phase")) or _clean_text(er.get("condition"))
+                if ph_v and ph_v not in cand_phases:
+                    cand_phases.append(ph_v)
+        if not cand_phases:
+            raise ValueError("No post_treatment phases discovered for `--post-phase all`.")
+        if len(cand_phases) == 1:
+            post_phase = cand_phases[0]
+        else:
+            out_root = _validate_safe_output_dir(output_dir, bundle.derivatives)
+            out_root.mkdir(parents=True, exist_ok=True)
+            phase_results: dict[str, Any] = {}
+            rank_parts: list[pd.DataFrame] = []
+            for ph_item in cand_phases:
+                safe_ph = "".join(ch if ch.isalnum() or ch in "._-+" else "_" for ch in ph_item)
+                sub_out = out_root / f"phase_{safe_ph}"
+                res_p = run_sni_ketamine_rescue_screen(
+                    bundle,
+                    sub_out,
+                    healthy_group=healthy_group,
+                    disease_group=disease_group,
+                    arm_column=arm_column,
+                    vehicle_arm=vehicle_arm,
+                    reference_rescue_arm=ref_resolved or "none",
+                    baseline_phase=baseline_phase,
+                    post_phase=ph_item,
+                    quality_tiers=quality_tiers,
+                    minimum_n_for_test=minimum_n_for_test,
+                    silence_floor_fraction_of_healthy=silence_floor_fraction_of_healthy,
+                    hypersynchrony_z_max=hypersynchrony_z_max,
+                    weights=weights,
+                )
+                phase_results[ph_item] = res_p
+                rk_p = pd.read_parquet(sub_out / "compound_rescue_ranking.parquet")
+                rk_p.insert(0, "post_phase_tested", ph_item)
+                rank_parts.append(rk_p)
+            combined_rank = _safe_concat(rank_parts)
+            _write_pair(out_root, "multi_phase_rescue_ranking", combined_rank)
+            (out_root / "report.md").write_text(
+                "# Multi-Phase Disease Rescue Screen (`--post-phase all`)\n\n"
+                + f"- Phases analyzed separately: `{cand_phases}`\n"
+                + f"- Healthy group: `{healthy_group}` | Disease group: `{disease_group}` | Reference arm: `{ref_resolved}`\n\n"
+                + "```text\n"
+                + combined_rank.to_string(index=False)
+                + "\n```\n",
+                encoding="utf-8",
+            )
+            return {
+                "playbook": "sni_ketamine_rescue_screen",
+                "mode": "multi_phase_all",
+                "output_dir": str(out_root),
+                "phases_analyzed": cand_phases,
+                "per_phase_results": phase_results,
+            }
+
     out = _validate_safe_output_dir(output_dir, bundle.derivatives)
     out.parent.mkdir(parents=True, exist_ok=True)
     stage_dir = Path(tempfile.mkdtemp(prefix=f".{out.name}.staging_", dir=str(out.parent)))
@@ -1052,11 +1207,15 @@ def run_sni_ketamine_rescue_screen(
             disease_group=disease_group,
             arm_column=arm_column,
             vehicle_arm=vehicle_arm,
-            reference_rescue_arm=reference_rescue_arm,
+            reference_rescue_arm=ref_resolved,
             silence_floor_fraction_of_healthy=silence_floor_fraction_of_healthy,
             hypersynchrony_z_max=hypersynchrony_z_max,
             weights=weights,
         )
+        model_info["healthy_group_resolved"] = healthy_group
+        model_info["disease_group_resolved"] = disease_group
+        model_info["vehicle_arm_resolved"] = vehicle_arm
+        model_info["reference_rescue_arm_resolved"] = ref_resolved
         _write_pair(stage_dir, "subject_rescue_scores", scores_df)
         _write_pair(stage_dir, "compound_rescue_ranking", ranking_df)
         (stage_dir / "disease_rescue_model_audit.json").write_text(

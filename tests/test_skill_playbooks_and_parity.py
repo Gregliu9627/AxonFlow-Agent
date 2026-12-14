@@ -150,8 +150,8 @@ def _write_curated_recording(
 # 1. Cross-Repo Version Pinning (`2.0.1`) & Deep Documentation Code-Block Audit (#16)
 # --------------------------------------------------------------------------- #
 def test_cross_repo_version_pin_and_deep_markdown_command_audit() -> None:
-    assert maxone_mea.__version__ == "2.0.7"
-    assert axonflow_agent.__version__ == "2.0.7"
+    assert maxone_mea.__version__ == "2.0.8"
+    assert axonflow_agent.__version__ == "2.0.8"
     req_text = (SKILL_ROOT / "requirements.txt").read_text(encoding="utf-8")
     assert f"axonflow-mea=={maxone_mea.__version__}" in req_text
     assert "git+https://" not in req_text
@@ -2337,7 +2337,7 @@ def test_v207_pypi_packaging_cli_and_playbook_scientific_hardening(tmp_path: Pat
     # 1) CLI --version and install-skill byte-parity with repo-root skill files
     ver_res = runner.invoke(agent_cli_app, ["--version"])
     assert ver_res.exit_code == 0
-    assert "axonflow-agent 2.0.7" in ver_res.stdout
+    assert "axonflow-agent 2.0.8" in ver_res.stdout
 
     installed_dir = tmp_path / "installed_skill"
     inst_res = runner.invoke(agent_cli_app, ["install-skill", "--dest", str(installed_dir)])
@@ -2348,7 +2348,13 @@ def test_v207_pypi_packaging_cli_and_playbook_scientific_hardening(tmp_path: Pat
     ).read_text(encoding="utf-8")
     for ref_md in sorted((SKILL_ROOT / "references").glob("*.md")):
         assert (installed_dir / "references" / ref_md.name).read_text(encoding="utf-8") == ref_md.read_text(encoding="utf-8")
-    for pb_name in ("sni_ketamine_rescue_screen.py", "sliding_window_pkpd.py", "spatial_distance_coupling.py"):
+    for pb_name in (
+        "sni_ketamine_rescue_screen.py",
+        "sliding_window_pkpd.py",
+        "spatial_distance_coupling.py",
+        "unified_cohort_comparison.py",
+        "publication_figure_atlas.py",
+    ):
         assert (installed_dir / "playbooks" / pb_name).is_file()
     assert (installed_dir / "scripts" / "validate_custom_analysis.py").is_file()
 
@@ -2362,7 +2368,7 @@ def test_v207_pypi_packaging_cli_and_playbook_scientific_hardening(tmp_path: Pat
         text=True,
     )
     assert proc.returncode == 0, f"pip wheel failed:\n{proc.stdout}\n{proc.stderr}"
-    wheels = sorted(wheel_dir.glob("axonflow_agent-2.0.7-*.whl"))
+    wheels = sorted(wheel_dir.glob("axonflow_agent-2.0.8-*.whl"))
     assert len(wheels) == 1, f"Expected 1 axonflow_agent wheel, found {wheels}"
     with zipfile.ZipFile(wheels[0], "r") as zf:
         names = set(zf.namelist())
@@ -2372,7 +2378,7 @@ def test_v207_pypi_packaging_cli_and_playbook_scientific_hardening(tmp_path: Pat
         top_levels = {line.strip() for line in zf.read(top_level_files[0]).decode("utf-8").splitlines() if line.strip()}
         assert top_levels == {"axonflow_agent"}
         metadata_text = zf.read(meta_files[0]).decode("utf-8")
-        assert "Requires-Dist: axonflow-mea==2.0.7" in metadata_text
+        assert "Requires-Dist: axonflow-mea==2.0.8" in metadata_text
         assert "git+https://" not in metadata_text
         assert "axonflow_agent/py.typed" in names
         assert "axonflow_agent/skill_data/SKILL.md" in names
@@ -2550,13 +2556,13 @@ def test_round1_audit_agent_cli_security_and_playbook_contracts(tmp_path: Path) 
     doc_payload = json.loads(doc_res.stdout)
     assert doc_payload["healthy"] is True
     assert doc_payload["versions_aligned"] is True
-    assert doc_payload["axonflow_agent_version"] == "2.0.7"
-    assert doc_payload["axonflow_mea_version"] == "2.0.7"
+    assert doc_payload["axonflow_agent_version"] == "2.0.8"
+    assert doc_payload["axonflow_mea_version"] == "2.0.8"
 
     pb_res = runner.invoke(agent_cli_app, ["list-playbooks", "--json"])
     assert pb_res.exit_code == 0, pb_res.stdout
     pb_payload = json.loads(pb_res.stdout)
-    assert len(pb_payload["playbooks"]) == 3
+    assert len(pb_payload["playbooks"]) == 5
 
     # 2) install_skill symlink defense (symlink dest, symlink intermediate parent, interior symlink) + standalone playbook overlay
     real_target = tmp_path / "real_target"
@@ -3158,6 +3164,210 @@ def test_pkpd_multidose_per_arm_washout_isolation_and_settle_exclusion(tmp_path:
         assert set(tc.loc[tc["pkpd_epoch"] == "washout", "parent_event_id"].astype(str)) == expected_wash
         assert set(tc.loc[tc["pkpd_epoch"] == "drug", "phase"].astype(str)) == {dph}
         assert set(tc.loc[tc["parent_event_id"] == "settle_01", "pkpd_epoch"].astype(str)) == {"other"}
+
+
+# --------------------------------------------------------------------------- #
+# 17. v2.0.8 User Feedback Upgrade: inspect, compare, plot-atlas,
+#     non-Sham/SNI rescue-screen, --post-phase all, --drug-phase all, fast-onset PK/PD
+# --------------------------------------------------------------------------- #
+def test_v208_inspect_compare_plot_atlas_and_flexible_playbooks(tmp_path: Path) -> None:
+    from typer.testing import CliRunner
+
+    from axonflow_agent.playbooks import (
+        publication_figure_atlas,
+        unified_cohort_comparison,
+    )
+
+    runner = CliRunner()
+    rng = np.random.default_rng(20260814)
+
+    # Build a non-Sham/SNI, Ketamine-free, multi-dose cohort (WT vs KO × Saline vs DrugA, 2 doses)
+    deriv = tmp_path / "deriv_v208"
+    (deriv / "metadata").mkdir(parents=True)
+    coords = [("u1", 40.0, 40.0), ("u2", 110.0, 50.0), ("u3", 380.0, 120.0), ("u4", 720.0, 300.0)]
+    rec_rows, ev_rows = [], []
+    cohort_specs = [
+        *[("WT", "Saline", f"wt_sal_{i}") for i in range(1, 5)],
+        *[("KO", "Saline", f"ko_sal_{i}") for i in range(1, 5)],
+        *[("KO", "DrugA", f"ko_drg_{i}") for i in range(1, 5)],
+    ]
+    for grp, arm, rid in cohort_specs:
+        rec_rows.append(
+            {
+                "recording_id": rid,
+                "recording_path": f"/arch/{rid}.h5",
+                "experimental_unit_id": rid,
+                "subject_id": rid,
+                "group": grp,
+                "treatment_arm": arm,
+            }
+        )
+        ev_rows.extend(
+            [
+                {"recording_id": rid, "event_id": "e1", "phase": "baseline_ACSF", "condition": "ACSF", "role": "baseline", "concentration_nM": 0.0, "start_s": 0.0, "stop_s": 90.0},
+                {"recording_id": rid, "event_id": "e2", "phase": "dose_low", "condition": arm, "role": "drug", "concentration_nM": 100.0, "start_s": 90.0, "stop_s": 180.0},
+                {"recording_id": rid, "event_id": "e3", "phase": "dose_high", "condition": arm, "role": "drug", "concentration_nM": 1000.0, "start_s": 180.0, "stop_s": 270.0},
+                {"recording_id": rid, "event_id": "e4", "phase": "washout", "condition": "ACSF", "role": "washout", "concentration_nM": 0.0, "start_s": 270.0, "stop_s": 360.0},
+            ]
+        )
+        b_hz = 2.0 if grp == "WT" else 7.5
+        d1_hz = 2.0 if grp == "WT" else (4.2 if arm == "DrugA" else 7.2)
+        d2_hz = 2.0 if grp == "WT" else (2.3 if arm == "DrugA" else 7.0)
+        w_hz = 2.0 if grp == "WT" else (5.0 if arm == "DrugA" else 6.8)
+        tr = {}
+        for uid, _, _ in coords:
+            tr[uid] = np.sort(
+                np.concatenate(
+                    [
+                        _poisson_spikes(rng, 0.0, 90.0, b_hz),
+                        _poisson_spikes(rng, 90.0, 180.0, d1_hz),
+                        _poisson_spikes(rng, 180.0, 270.0, d2_hz),
+                        _poisson_spikes(rng, 270.0, 360.0, w_hz),
+                    ]
+                )
+            )
+        _write_curated_recording(deriv, rid, coords, tr, duration_s=360.0)
+        # Attach realistic upsampled waveform features for Figure 2 Atlas
+        wf_df = pd.DataFrame(
+            [
+                {
+                    "recording_id": rid,
+                    "unit_id": uid,
+                    "main_channel_id": str(i),
+                    "unit_x_um": float(x),
+                    "unit_y_um": float(y),
+                    "waveform_metric_valid": True,
+                    "trough_to_peak_ms_upsampled": 0.32 if i % 2 == 0 else 0.64,
+                    "negative_half_width_ms_upsampled": 0.19 if i % 2 == 0 else 0.34,
+                }
+                for i, (uid, x, y) in enumerate(coords)
+            ]
+        )
+        wf_df.to_parquet(
+            deriv / "recordings" / rid / "spikes" / "kilosort4" / "sua" / "unit_waveform_features.parquet",
+            index=False,
+        )
+
+    pd.DataFrame(rec_rows).to_csv(deriv / "metadata" / "recordings.csv", index=False)
+    pd.DataFrame(ev_rows).to_csv(deriv / "metadata" / "events.csv", index=False)
+    freeze_canonical_bundle(deriv, sorter="kilosort4")
+
+    # 1) CLI `axonflow-agent inspect --json` detects WT/KO, Saline/DrugA, multi-dose, N=4
+    insp_res = runner.invoke(agent_cli_app, ["inspect", "--derivatives", str(deriv), "--json"])
+    assert insp_res.exit_code == 0, insp_res.stdout
+    insp = json.loads(insp_res.stdout)
+    assert insp["bundle_locked"] is True
+    assert insp["is_multi_dose"] is True
+    assert insp["detected_healthy_group"] == "WT"
+    assert insp["detected_disease_group"] == "KO"
+    assert insp["detected_vehicle_arm"] == "Saline"
+    assert insp["detected_reference_rescue_arm"] is None
+    assert "--drug-phase all" in insp["feasibility"]["sliding_pkpd"]["recommended_cli"]
+    assert "--post-phase all" in insp["feasibility"]["rescue_screen"]["recommended_cli"]
+
+    # 2) CLI `axonflow-agent compare` runs unified methodology-locked comparison & passes validator
+    cmp_out = tmp_path / "out_compare"
+    cmp_res = runner.invoke(
+        agent_cli_app,
+        [
+            "compare",
+            "--derivatives",
+            str(deriv),
+            "--output-dir",
+            str(cmp_out),
+            "--vehicle-arm",
+            "Saline",
+            "--minimum-n-for-test",
+            "4",
+        ],
+    )
+    assert cmp_res.exit_code == 0, cmp_res.stdout
+    ok_cmp, iss_cmp = validate_custom_analysis.validate_custom_analysis_dir(cmp_out, deriv)
+    assert ok_cmp is True, f"compare failed validator: {iss_cmp}"
+    lock_cmp = json.loads((cmp_out / "comparison_methodology_lock.json").read_text(encoding="utf-8"))
+    assert lock_cmp["between_group_test_family"] == "uniform_independent_mannwhitney"
+    assert lock_cmp["omnibus_test_family"] == "kruskal_wallis"
+    between_df = pd.read_parquet(cmp_out / "between_group_contrasts.parquet")
+    assert set(between_df["test_family"].unique()) == {"uniform_independent_mannwhitney"}
+    assert (cmp_out / "figures" / "unified_group_comparison_dashboard.png").is_file()
+    assert (cmp_out / "figures" / "unified_phase_trajectories.png").is_file()
+    assert unified_cohort_comparison is not None
+
+    # 3) CLI `axonflow-agent plot-atlas` generates all 4 300-DPI publication figures & passes validator
+    atlas_out = tmp_path / "out_atlas"
+    atlas_res = runner.invoke(
+        agent_cli_app,
+        ["plot-atlas", "--derivatives", str(deriv), "--output-dir", str(atlas_out), "--minimum-n-for-test", "4"],
+    )
+    assert atlas_res.exit_code == 0, atlas_res.stdout
+    ok_at, iss_at = validate_custom_analysis.validate_custom_analysis_dir(atlas_out, deriv)
+    assert ok_at is True, f"plot-atlas failed validator: {iss_at}"
+    for stem in (
+        "fig1_cohort_raster_and_psth",
+        "fig2_waveform_morphology_and_array_map",
+        "fig3_unified_group_comparison",
+        "fig4_network_synchrony_and_coupling",
+    ):
+        assert (atlas_out / "figures" / f"{stem}.png").is_file()
+        assert (atlas_out / "figures" / f"{stem}.svg").is_file()
+    assert publication_figure_atlas is not None
+
+    # 4) Non-Sham/SNI & Ketamine-free `rescue-screen` with `--post-phase all` succeeds cleanly
+    resc_out = tmp_path / "out_rescue_all"
+    resc_res = runner.invoke(
+        agent_cli_app,
+        [
+            "rescue-screen",
+            "--derivatives",
+            str(deriv),
+            "--output-dir",
+            str(resc_out),
+            "--post-phase",
+            "all",
+            "--minimum-n-for-test",
+            "4",
+        ],
+    )
+    assert resc_res.exit_code == 0, resc_res.stdout
+    assert (resc_out / "multi_phase_rescue_ranking.csv").is_file()
+    for ph in ("dose_low", "dose_high"):
+        sub_r = resc_out / f"phase_{ph}"
+        ok_r, iss_r = validate_custom_analysis.validate_custom_analysis_dir(sub_r, deriv)
+        assert ok_r is True, f"rescue-screen phase_{ph} failed validator: {iss_r}"
+        aud = json.loads((sub_r / "disease_rescue_model_audit.json").read_text(encoding="utf-8"))
+        assert aud["healthy_group_resolved"] == "WT"
+        assert aud["disease_group_resolved"] == "KO"
+        assert aud["reference_rescue_arm_resolved"] is None
+
+    # 5) Multi-dose `sliding-pkpd` with `--drug-phase all` + fast-onset non-parametric metrics
+    pk_out = tmp_path / "out_pkpd_all"
+    pk_res = runner.invoke(
+        agent_cli_app,
+        [
+            "sliding-pkpd",
+            "--derivatives",
+            str(deriv),
+            "--output-dir",
+            str(pk_out),
+            "--drug-phase",
+            "all",
+            "--vehicle-arm",
+            "Saline",
+            "--minimum-n-for-test",
+            "4",
+        ],
+    )
+    assert pk_res.exit_code == 0, pk_res.stdout
+    assert (pk_out / "multi_phase_subject_pkpd_kinetics.csv").is_file()
+    for ph in ("dose_low", "dose_high"):
+        sub_pk = pk_out / f"phase_{ph}"
+        ok_p, iss_p = validate_custom_analysis.validate_custom_analysis_dir(sub_pk, deriv)
+        assert ok_p is True, f"sliding-pkpd phase_{ph} failed validator: {iss_p}"
+        uk = pd.read_parquet(sub_pk / "unit_pkpd_kinetics.parquet")
+        assert {"early_onset_effect_log2fc", "auc_effect_log2fc_min", "kinetics_fit_status"} <= set(uk.columns)
+        assert uk["early_onset_effect_log2fc"].notna().all()
+        assert uk["auc_effect_log2fc_min"].notna().all()
+
 
 
 

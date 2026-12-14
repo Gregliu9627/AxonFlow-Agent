@@ -47,7 +47,7 @@ text { font-family: "Inter", "DejaVu Sans", "Segoe UI", "Helvetica Neue", Arial,
   <rect x="4" y="4" width="1152" height="1132" rx="18" fill="url(#bg-grad)" stroke="#dbe5ee" stroke-width="1.5" />
   <rect x="36" y="28" width="5" height="56" rx="2" fill="#0284c7" stroke="none" />
   <text x="54" y="53" class="title">AxonFlow-Agent · HD-MEA Research Workflow</text>
-  <text x="54" y="81" class="subtitle">Conversational AI Collaboration × Local AxonFlow Core · <tspan style="font-family:'DejaVu Sans Mono','Consolas',monospace">axonflow-mea 2.0.7</tspan></text>
+  <text x="54" y="81" class="subtitle">Conversational AI Collaboration × Local AxonFlow Core · <tspan style="font-family:'DejaVu Sans Mono','Consolas',monospace">axonflow-mea 2.0.8</tspan></text>
   <rect x="818" y="36" width="132" height="30" rx="15" fill="#e0f2fe" stroke="none" />
   <text x="884.0" y="56" class="small" text-anchor="middle" style="fill:#0369a1;font-weight:700">Local Compute</text>
   <rect x="964" y="36" width="160" height="30" rx="15" fill="#ffe4e6" stroke="none" />
@@ -180,5 +180,5 @@ text { font-family: "Inter", "DejaVu Sans", "Segoe UI", "Helvetica Neue", Arial,
     <text x="590" y="1094" class="body" style="fill:#e2e8f0;font-size:14.5px">Report &amp; Methods Draft</text>
     <text x="910" y="1094" class="body" style="fill:#e2e8f0;font-size:14.5px">SHA-256 Provenance</text>
   </g>
-  <metadata>AxonFlow-Agent End-to-End HD-MEA Research Workflow (v2.0.7). Standard sans-serif and monospace typography; see FONT-LICENSE.txt.</metadata>
+  <metadata>AxonFlow-Agent End-to-End HD-MEA Research Workflow (v2.0.8). Standard sans-serif and monospace typography; see FONT-LICENSE.txt.</metadata>
 </svg>

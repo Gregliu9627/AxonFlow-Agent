@@ -5,6 +5,7 @@ Every custom downstream Python script authored by the agent MUST load data throu
 ```python
 from maxone_mea.downstream import (
     load_canonical_bundle,
+    inspect_bundle_capabilities,
     ExposureClock,
     BaselineAnchor,
     detrend_rundown,
@@ -12,8 +13,16 @@ from maxone_mea.downstream import (
     EvokedResponseExtractor,
     ChallengeKineticsExtractor,
     SubjectInferenceEngine,
+    ComparisonSpec,
+    run_unified_cohort_comparison,
+    CustomAnalysisSession,
     assert_inference_unit_table,
     bh_adjust,
+    build_cohort_palette,
+    despine_axes,
+    place_smart_legend,
+    publication_style_context,
+    save_publication_figure,
 )
 ```
 
@@ -60,8 +69,13 @@ For the full directory map and copy-paste Python / R / MATLAB / Prism recipes, s
 - `engine.difference_in_differences(subj_df, pre_label="baseline_VEH", post_label="drug_X", vehicle_arm="Vehicle", treatment_arm="Drug")` — filters by `arm_column` before indexing, runs paired within-subject Wilcoxon DiD (`tested_wilcoxon_paired_did`) on split-animal block designs vs Mann-Whitney U on independent arms, and gates finite p-values on `N >= max(4, minimum_n_for_test)`.
 - `engine.score_drug_rescue_trajectories(subj_df, feature_columns=[...], healthy_group="Sham", disease_group="SNI", baseline_label="baseline_VEH", post_label="drug_X", vehicle_arm="Vehicle", reference_rescue_arm="Ketamine")` — uses `class_weight="balanced"`, label-blind class-balanced fold midpoint imputation (`baseline_imputation_scope="fold_local_class_balanced_blind_midpoint"`), matched held-out fold models for BOTH `prob_pre` and `prob_post` (zero synthetic `R_disease` bias when `X_post == X_pre`), leave-one-out Ketamine reference vectors (`reference_rescue_vector_loo_applied`), emits `rescue_score_vehicle_centered`, retains silenced post-treatment slices with `NaN` conditional features (penalized via `post_feature_missingness`), and records `weak_baseline_separation_warning` in `model_info`.
 
-## 6. Custom Analysis Manifest Keys (for `validate_custom_analysis.py`)
-Write `run_manifest.json` via `write_run_manifest(..., command="playbook:<name>", inputs=[bundle_lock_path(bundle.derivatives)], config=..., extra={...})` and declare:
-- `declared_windows_by_recording` (when emitting custom sliding-window tables);
-- `expected_analysis_labels` (and optionally `expected_subject_stage_pairs`) for subject-level stage completeness;
-- `config["minimum_n_for_test"]` matching the `SubjectInferenceEngine` floor used.
+## 6. Custom Analysis Manifest Keys & `CustomAnalysisSession` (for `validate_custom_analysis.py`)
+Prefer wrapping any custom Python script inside `CustomAnalysisSession(bundle, output_dir, command="custom:<name>")`:
+- `session.write_table(stem, df)` writes synced `.parquet` + `.csv` pairs and automatically tracks `declared_windows_by_recording`, `expected_table_analysis_labels`, and `expected_subject_stage_pairs`;
+- `session.declare_subset_scope(recordings=..., subjects=..., events_by_recording=..., rationale="...")` explicitly documents an intentional group/phase subset so `validate_custom_analysis.py` honors the declared subset without relaxing silent-drop detection;
+- `session.finalize(validate=True, strict=True)` writes `run_manifest.json` bound to `bundle_lock.json` SHA-256 and runs exit validation automatically.
+
+## 7. Preflight Inspector, Unified Comparison & Publication Plotting (`v2.0.8`)
+- `inspect_bundle_capabilities(derivatives)` / `axonflow-agent inspect --derivatives <dir>`: fast (<0.5 s) audit of exact `groups`, `treatment_arms`, cell replicate counts $N$, pairing topology, multi-dose phases, 0-SUA slices, pulse/LFP eligibility, and pre-filled commands.
+- `run_unified_cohort_comparison(derivatives, output_dir, spec=ComparisonSpec(...))` / `axonflow-agent compare`: locks ONE uniform methodology (`comparison_methodology_lock.json`: `entity_reducer`, `baseline_transform`, `detrend_method`, cohort-wide uniform statistical test family, tiered BH-FDR, Okabe-Ito group palette) across all groups, arms, phases, and endpoints.
+- `maxone_mea.downstream.plotting`: use `build_cohort_palette`, `publication_style_context`, `despine_axes`, `place_smart_legend`, `save_publication_figure`, `plot_paired_trajectory_and_shift_panel`, `plot_raster_and_dual_psth`, `plot_waveform_and_array_atlas`, and `plot_unified_group_comparison_grid` (300 DPI PNG + vector SVG). Always visually inspect every rendered `.png` before delivering figures to the researcher.
