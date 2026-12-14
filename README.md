@@ -1,6 +1,6 @@
 # AxonFlow-Agent
 
-**Version 2.0.7** · Companion AI Research Agent for [AxonFlow](https://github.com/Gregliu9627/AxonFlow) (`axonflow-mea==2.0.7`)
+**Version 2.0.7** · Companion AI Research Agent for [AxonFlow](https://github.com/Gregliu9627/AxonFlow) (`axonflow-mea==2.0.7`) · [Output Files & Custom Downstream Guide](https://github.com/Gregliu9627/AxonFlow/blob/main/docs/OUTPUT_DATA_GUIDE.md)
 
 `AxonFlow-Agent` is a general-purpose **AI Research Agent Skill and guardrailed downstream analysis playbook package** (PyPI: `axonflow-agent`) for high-density microelectrode array (HD-MEA) electrophysiology, featuring full built-in support for MaxWell MaxOne/MaxTwo recordings and platform extensibility via SpikeInterface.
 
@@ -98,7 +98,7 @@ Start a new chat and describe your `.h5` folder path and experimental protocol i
 
 ## 5. Offline Standalone CLI Usage (Optional, No AI Client Required)
 
-Once a project has a locked `PROJECT/derivatives/bundle_lock.json`, you can execute all three built-in advanced playbooks and the scientific exit validator directly via `axonflow-agent` (or via scripts inside `$SKILL_DIR`):
+Once a project has a locked `PROJECT/derivatives/bundle_lock.json`, you can execute all three built-in advanced playbooks and the scientific exit validator directly via `axonflow-agent` (or via scripts inside `$SKILL_DIR`). For a full directory map, column schema, and Excel/Prism, Python, R, and MATLAB examples covering every table under `PROJECT/derivatives/`, see the [AxonFlow Output Files & Custom Downstream Analysis Guide](https://github.com/Gregliu9627/AxonFlow/blob/main/docs/OUTPUT_DATA_GUIDE.md):
 
 ```bash
 # Option 1: Unified CLI installed from PyPI

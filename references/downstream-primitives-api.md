@@ -17,6 +17,23 @@ from maxone_mea.downstream import (
 )
 ```
 
+## 0. Canonical Bundle File & Column Quick Reference (`derivatives/`)
+
+For the full directory map and copy-paste Python / R / MATLAB / Prism recipes, see [`docs/OUTPUT_DATA_GUIDE.md`](https://github.com/Gregliu9627/AxonFlow/blob/main/docs/OUTPUT_DATA_GUIDE.md). Key frozen tables under `derivatives/` (all indexed by `bundle_lock.json`):
+
+- `metadata/recordings.csv`: `recording_id`, `recording_path`, `experimental_unit_id`, `subject_id`, `group`, `treatment_arm`.
+- `metadata/events.csv`: `recording_id`, `event_id`, `phase`, `condition`, `role`, `concentration_nM` (optional), `start_s`, `stop_s`.
+- `recordings/<id>/artifacts/channel_qc_effective.parquet`: `channel_id`, `x_um`, `y_um`, `is_good` (post-demotion authoritative channel QC).
+- `recordings/<id>/artifacts/bad_intervals.parquet`: `recording_id`, `channel_id` (blank/null = shared array-wide; non-empty = channel-local), `start_s`, `stop_s`, `reason`, `source`.
+- `recordings/<id>/pulses/stim_pulses.parquet`: `pulse_id`, `train_id`, `stim_type`, `pulse_time_s`, `blank_before_ms`, `blank_after_ms`.
+- `recordings/<id>/spikes/<sorter>/sua/unit_quality_metrics_manual_curated.parquet`: `unit_id`, `quality_tier` (`SUA_strict`, `SUA_lenient`, `multi_unit_or_noise`), `num_spikes`, `isi_violations_ratio_valid_time`, `snr_valid_noise`, `presence_ratio_valid_time`, `duplicate_candidate_exclude`.
+- `recordings/<id>/spikes/<sorter>/sua/unit_waveform_features.parquet`: `unit_id`, `main_channel_id`, coordinates (`x_um`/`y_um`), `waveform_metric_valid`, `trough_to_peak_ms_upsampled`, `negative_half_width_ms_upsampled`, `peak_to_trough_ratio_upsampled`, `repolarization_slope_normalized_per_ms`, `waveform_was_inverted`.
+- `recordings/<id>/spikes/<sorter>/features/sorted_unit_spikes.parquet`: `recording_id`, `unit_id`, `main_channel_id`, `frame_no_relative`, `time_s`, `sorting_duration_s`, `time_is_good` (always filter to `True` for clean spikes).
+- `recordings/<id>/spikes/<sorter>/features/unit_condition_features.parquet`: `unit_id`, `event_id`, `valid_duration_s`, `excluded_duration_s`, `n_spikes`, `firing_rate_hz`, `isi_median_s`, `isi_cv`, `cv2`, `burst_isi_fraction`.
+- `recordings/<id>/spikes/<sorter>/network/{network_bursts,sttc_edges,network_condition_summary,network_node_metrics}.parquet`: array bursts and pairwise STTC edges.
+- `recordings/<id>/lfp/lfp_channel_band_power.parquet` (only when `lfp_eligibility.json` confirms `hardware_hpf_hz <= 5 Hz` and `output_class == "standard_lfp"`).
+- `recipes/<recipe>/*.{csv,parquet}`: dual CSV/Parquet recipe tables (`unit_phase_features`, `subject_phase_summary`, `paired_contrast_statistics`, `vehicle_did_statistics`, `evoked_psth`, `challenge_timecourse`, etc.) ready for direct plotting or secondary analysis.
+
 ## 1. `load_canonical_bundle(derivatives, verify_hashes=True)`
 - Verifies SHA-256 fingerprints of `recordings.csv`, `events.csv`, and every per-recording upstream table against `bundle_lock.json`.
 - Key methods: `bundle.recording_ids`, `bundle.recordings`, `bundle.events`, `bundle.unit_spike_trains(rec_id, clean_only=True)` (preserves 0-spike curated units and filters to `time_is_good` spikes when `clean_only=True`!), `bundle.bad_intervals(rec_id)`, `bundle.pulses(rec_id)`, `bundle.lfp_band_power(rec_id)` (returns `None` on ineligible 300 Hz HPF files).
