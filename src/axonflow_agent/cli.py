@@ -326,7 +326,7 @@ def rescue_screen_command(
     disease_group: Annotated[str, typer.Option("--disease-group")] = "SNI",
     arm_column: Annotated[str, typer.Option("--arm-column")] = "treatment_arm",
     vehicle_arm: Annotated[str, typer.Option("--vehicle-arm")] = "Vehicle",
-    reference_rescue_arm: Annotated[str, typer.Option("--reference-rescue-arm")] = "Ketamine",
+    reference_rescue_arm: Annotated[str, typer.Option("--reference-rescue-arm")] = "auto",
     baseline_phase: Annotated[str | None, typer.Option("--baseline-phase")] = None,
     post_phase: Annotated[str | None, typer.Option("--post-phase")] = None,
     quality_tiers: Annotated[str, typer.Option("--quality-tiers")] = "SUA_strict,SUA_lenient",
@@ -471,6 +471,25 @@ def spatial_coupling_command(
     raise typer.Exit(code=rc)
 
 
+@app.command("review-qc")
+def review_qc_command(
+    review_dir: Annotated[
+        Path, typer.Option("--review-dir", exists=True, file_okay=False, readable=True,
+                          help="Directory containing the exported HTML, index, units and manifest."),
+    ],
+    as_json: Annotated[bool, typer.Option("--json", help="Emit machine-readable diagnostic evidence.")] = False,
+) -> None:
+    """Verify a review export and summarize QC before manual curation, without changing decisions."""
+    from .review_qc import format_report, inspect_review
+
+    try:
+        report = inspect_review(review_dir)
+        typer.echo(json.dumps(report, indent=2, ensure_ascii=False) if as_json else format_report(report))
+    except (ValueError, KeyError, OSError, TypeError, AttributeError) as exc:
+        typer.secho(f"Cannot verify waveform review: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from exc
+
+
 @app.command("inspect")
 def inspect_command(
     derivatives: Annotated[
@@ -572,6 +591,9 @@ def plot_atlas_command(
         Path,
         typer.Option("--output-dir", "-o", help="Output directory for 4-figure publication atlas."),
     ],
+    comparison_dir: Annotated[
+        Path | None, typer.Option("--comparison-dir", help="Use the verified comparison tables and locked settings.")
+    ] = None,
     recording_id: Annotated[
         str | None,
         typer.Option("--recording-id", help="Optional representative recording for Raster+PSTH panel."),
@@ -595,6 +617,8 @@ def plot_atlas_command(
     ]
     if recording_id is not None:
         argv.extend(["--recording-id", recording_id])
+    if comparison_dir is not None:
+        argv.extend(["--comparison-dir", str(comparison_dir)])
     try:
         rc = publication_figure_atlas.main(argv)
     except (FileNotFoundError, ValueError, RuntimeError, OSError, KeyError) as exc:

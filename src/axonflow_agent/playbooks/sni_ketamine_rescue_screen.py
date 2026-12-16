@@ -992,7 +992,7 @@ def run_sni_ketamine_rescue_screen(
     disease_group: str = "SNI",
     arm_column: str = "treatment_arm",
     vehicle_arm: str = "Vehicle",
-    reference_rescue_arm: str = "Ketamine",
+    reference_rescue_arm: str = "auto",
     baseline_phase: str | None = None,
     post_phase: str | None = None,
     quality_tiers: tuple[str, ...] = ("SUA_strict", "SUA_lenient"),
@@ -1053,15 +1053,21 @@ def run_sni_ketamine_rescue_screen(
     ):
         vehicle_arm = auto_v
 
+    if healthy_group not in avail_groups or disease_group not in avail_groups or healthy_group == disease_group:
+        raise ValueError("Specify distinct, verified --healthy-group and --disease-group values from the bundle.")
+    if vehicle_arm not in avail_arms:
+        raise ValueError("Rescue screening requires an explicit, available --vehicle-arm.")
     ref_raw = str(reference_rescue_arm or "").strip()
     ref_resolved: str | None
     if ref_raw.lower() in {"", "none", "null"}:
         ref_resolved = None
-    elif ref_raw.lower() == "auto" or (ref_raw == "Ketamine" and avail_arms and "Ketamine" not in avail_arms):
+    elif ref_raw.lower() == "auto":
         ref_resolved = auto_ref
     else:
         ref_resolved = ref_raw
 
+    if ref_resolved is not None and (ref_resolved not in avail_arms or ref_resolved == vehicle_arm):
+        raise ValueError("Select a reference rescue arm present in the cohort and distinct from vehicle.")
     if ref_resolved is None and weights[2] > 0.0:
         w12 = weights[0] + weights[1]
         if w12 > 0.0:
@@ -1094,51 +1100,87 @@ def run_sni_ketamine_rescue_screen(
                     cand_phases.append(ph_v)
         if not cand_phases:
             raise ValueError("No post_treatment phases discovered for `--post-phase all`.")
+        for ph in cand_phases:
+            matching = ev_scan["phase"].fillna(ev_scan["condition"]).astype(str).eq(ph)
+            missing = set(bundle.recording_ids) - set(ev_scan.loc[matching, "recording_id"].astype(str))
+            if missing:
+                raise ValueError(f"Rescue requires a shared post-treatment phase. {ph!r} missing in {sorted(missing)}.")
         if len(cand_phases) == 1:
             post_phase = cand_phases[0]
         else:
-            out_root = _validate_safe_output_dir(output_dir, bundle.derivatives)
-            out_root.mkdir(parents=True, exist_ok=True)
-            phase_results: dict[str, Any] = {}
-            rank_parts: list[pd.DataFrame] = []
-            for ph_item in cand_phases:
-                safe_ph = "".join(ch if ch.isalnum() or ch in "._-+" else "_" for ch in ph_item)
-                sub_out = out_root / f"phase_{safe_ph}"
-                res_p = run_sni_ketamine_rescue_screen(
-                    bundle,
-                    sub_out,
-                    healthy_group=healthy_group,
-                    disease_group=disease_group,
-                    arm_column=arm_column,
-                    vehicle_arm=vehicle_arm,
-                    reference_rescue_arm=ref_resolved or "none",
-                    baseline_phase=baseline_phase,
-                    post_phase=ph_item,
-                    quality_tiers=quality_tiers,
-                    minimum_n_for_test=minimum_n_for_test,
-                    silence_floor_fraction_of_healthy=silence_floor_fraction_of_healthy,
-                    hypersynchrony_z_max=hypersynchrony_z_max,
-                    weights=weights,
+            target = _validate_safe_output_dir(output_dir, bundle.derivatives)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            out_root = Path(tempfile.mkdtemp(prefix=f".{target.name}.staging_", dir=target.parent))
+            children: dict[str, str] = {}
+            try:
+                phase_results: dict[str, Any] = {}
+                rank_parts: list[pd.DataFrame] = []
+                for ph_item in cand_phases:
+                    safe_ph = "".join(ch if ch.isalnum() or ch in "._-+" else "_" for ch in ph_item)
+                    sub_out = out_root / f"phase_{safe_ph}"
+                    if sub_out.exists():
+                        raise ValueError("Drug phase names collide after conversion to safe directory names.")
+                    res_p = run_sni_ketamine_rescue_screen(
+                        bundle,
+                        sub_out,
+                        healthy_group=healthy_group,
+                        disease_group=disease_group,
+                        arm_column=arm_column,
+                        vehicle_arm=vehicle_arm,
+                        reference_rescue_arm=ref_resolved or "none",
+                        baseline_phase=baseline_phase,
+                        post_phase=ph_item,
+                        quality_tiers=quality_tiers,
+                        minimum_n_for_test=minimum_n_for_test,
+                        silence_floor_fraction_of_healthy=silence_floor_fraction_of_healthy,
+                        hypersynchrony_z_max=hypersynchrony_z_max,
+                        weights=weights,
+                    )
+                    phase_results[ph_item] = res_p
+                    children[ph_item] = sub_out.name
+                    rk_p = pd.read_parquet(sub_out / "compound_rescue_ranking.parquet")
+                    rk_p.insert(0, "post_phase_tested", ph_item)
+                    rank_parts.append(rk_p)
+                combined_rank = _safe_concat(rank_parts)
+                _write_pair(out_root, "multi_phase_rescue_ranking", combined_rank)
+                (out_root / "report.md").write_text(
+                    "# Multi-Phase Disease Rescue Screen (`--post-phase all`)\n\n"
+                    + f"- Phases analyzed separately: `{cand_phases}`\n"
+                    + f"- Healthy group: `{healthy_group}` | Disease group: `{disease_group}` | Reference arm: `{ref_resolved}`\n\n"
+                    + "```text\n"
+                    + combined_rank.to_string(index=False)
+                    + "\n```\n",
+                    encoding="utf-8",
                 )
-                phase_results[ph_item] = res_p
-                rk_p = pd.read_parquet(sub_out / "compound_rescue_ranking.parquet")
-                rk_p.insert(0, "post_phase_tested", ph_item)
-                rank_parts.append(rk_p)
-            combined_rank = _safe_concat(rank_parts)
-            _write_pair(out_root, "multi_phase_rescue_ranking", combined_rank)
-            (out_root / "report.md").write_text(
-                "# Multi-Phase Disease Rescue Screen (`--post-phase all`)\n\n"
-                + f"- Phases analyzed separately: `{cand_phases}`\n"
-                + f"- Healthy group: `{healthy_group}` | Disease group: `{disease_group}` | Reference arm: `{ref_resolved}`\n\n"
-                + "```text\n"
-                + combined_rank.to_string(index=False)
-                + "\n```\n",
-                encoding="utf-8",
-            )
+                for result in phase_results.values():
+                    result["output_dir"] = str(result["output_dir"]).replace(str(out_root), str(target))
+                    if "figures" in result:
+                        result["figures"] = [str(p).replace(str(out_root), str(target)) for p in result["figures"]]
+                for child in children.values():
+                    child_path = out_root / child / "run_manifest.json"
+                    child_doc = json.loads(child_path.read_text(encoding="utf-8"))
+                    extra = child_doc.get("extra", {})
+                    if "figures" in extra:
+                        extra["figures"] = [str(p).replace(str(out_root), str(target)) for p in extra["figures"]]
+                        child_path.write_text(json.dumps(child_doc, indent=2) + "\n", encoding="utf-8")
+                from maxone_mea.provenance import full_sha256
+                write_run_manifest(
+                    out_root / "run_manifest.json", command="playbook:multi-phase-rescue",
+                    inputs=[bundle_lock_path(bundle.derivatives)],
+                    config={"quality_tiers": list(quality_tiers), "minimum_n_for_test": minimum_n_for_test,
+                            "phases": cand_phases},
+                    extra={"phase_runs": children,
+                           "child_manifest_sha256": {p: full_sha256(out_root / d / "run_manifest.json")
+                                                     for p, d in children.items()}},
+                )
+                _commit_staged_directory(out_root, target)
+            finally:
+                if out_root.exists():
+                    shutil.rmtree(out_root, ignore_errors=True)
             return {
                 "playbook": "sni_ketamine_rescue_screen",
                 "mode": "multi_phase_all",
-                "output_dir": str(out_root),
+                "output_dir": str(target),
                 "phases_analyzed": cand_phases,
                 "per_phase_results": phase_results,
             }
@@ -1311,7 +1353,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--disease-group", default="SNI")
     parser.add_argument("--arm-column", default="treatment_arm")
     parser.add_argument("--vehicle-arm", default="Vehicle")
-    parser.add_argument("--reference-rescue-arm", default="Ketamine")
+    parser.add_argument("--reference-rescue-arm", default="auto")
     parser.add_argument("--baseline-phase", default=None)
     parser.add_argument("--post-phase", default=None, help="Explicit post-treatment phase name (or comma-separated per-arm phase names)")
     parser.add_argument("--quality-tiers", default="SUA_strict,SUA_lenient")

@@ -17,6 +17,7 @@ directly from any locked `CanonicalMEABundle` inside a validator-enforced
 from __future__ import annotations
 
 import argparse
+import json
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -41,7 +42,14 @@ from maxone_mea.downstream import (
     resolve_stratum_column,
     save_publication_figure,
 )
-from maxone_mea.network import compute_sttc_edges, detect_network_bursts, summarize_network
+from maxone_mea.downstream.comparison import (
+    comparison_network_config,
+    network_method_note,
+    network_spike_trains,
+    recording_network_summary,
+)
+from maxone_mea.downstream.validator import validate_custom_analysis_dir
+from maxone_mea.provenance import full_sha256
 
 
 def _events_with_phase(events: pd.DataFrame) -> pd.DataFrame:
@@ -56,19 +64,18 @@ def _events_with_phase(events: pd.DataFrame) -> pd.DataFrame:
 
 
 def _unit_coords_frame(bundle: CanonicalMEABundle, rec_id: str, quality_tiers: tuple[str, ...]) -> pd.DataFrame:
+    curated = bundle.curated_units(rec_id, quality_tiers=quality_tiers).copy()
+    curated["recording_id"] = str(rec_id)
+    curated["unit_id"] = curated["unit_id"].astype(str)
     wf = bundle.waveform_features(rec_id)
-    if wf is not None and not wf.empty:
-        out = wf.copy()
-        out["recording_id"] = str(rec_id)
-        out["unit_id"] = out["unit_id"].astype(str)
-        return out
-    cu = bundle.curated_units(rec_id, quality_tiers=quality_tiers)
-    if cu.empty:
-        return pd.DataFrame()
-    out = cu.copy()
-    out["recording_id"] = str(rec_id)
-    out["unit_id"] = out["unit_id"].astype(str)
-    return out
+    if wf is None or wf.empty:
+        return curated
+    wf = wf.copy()
+    if "recording_id" not in wf:
+        wf["recording_id"] = str(rec_id)
+    keys = ["recording_id", "unit_id"]
+    wf[keys] = wf[keys].astype(str)
+    return curated[keys].merge(wf, on=keys, how="inner", validate="one_to_one")
 
 
 def _render_fig4_network_panel(
@@ -93,7 +100,7 @@ def _render_fig4_network_panel(
             labels = [p for p in x_order if p in obs_labels] + [p for p in obs_labels if p not in x_order]
             x_map = {lab: idx for idx, lab in enumerate(labels)}
 
-            fig, (ax_nb, ax_cd) = plt.subplots(1, 2, figsize=(11.6, 4.4))
+            fig, (ax_nb, ax_cd) = plt.subplots(1, 2, figsize=(max(12.0, 8.5 + len(labels) * .85), 5.6))
 
             # Panel A: Network burst rate (or mean STTC fallback) across phases
             net_col = (
@@ -124,7 +131,7 @@ def _render_fig4_network_panel(
                         ax_nb.plot(gx, meds, marker="s", markersize=5.0, linewidth=2.2, color=color, label=f"{s_name} (n={n_subj})")
                         ax_nb.fill_between(gx, q25s, q75s, color=color, alpha=0.14)
                 ax_nb.set_xticks(range(len(labels)))
-                ax_nb.set_xticklabels(labels, rotation=18 if len(labels) > 3 else 0, ha="right" if len(labels) > 3 else "center")
+                ax_nb.set_xticklabels(labels, rotation=38 if len(labels) > 3 else 0, ha="right" if len(labels) > 3 else "center")
                 ax_nb.set_ylabel("Network Burst Rate (bursts/min)" if net_col == "network_bursts_per_min" else "Mean Pairwise STTC")
                 ax_nb.set_title("A. Network Synchrony Across Phases", pad=8)
                 y0_nb, y1_nb = ax_nb.get_ylim()
@@ -147,7 +154,7 @@ def _render_fig4_network_panel(
                 bin_order = ["Short (<150 µm)", "Medium (150–500 µm)", "Long (>500 µm)"]
                 linestyles = ("-", "--", ":", "-.")
                 markers = ("o", "s", "^", "D")
-                ph_present = [p for p in labels if p in set(de["phase"].astype(str))][:4]
+                ph_present = [p for p in labels if p in set(de["phase"].astype(str))]
                 for p_idx, ph_name in enumerate(ph_present):
                     sub_p = de.loc[de["phase"].astype(str) == ph_name]
                     xs, meds, q25s, q75s = [], [], [], []
@@ -191,6 +198,7 @@ def run_publication_figure_atlas(
     output_dir: str | Path,
     *,
     representative_recording_id: str | None = None,
+    comparison_dir: str | Path | None = None,
     psth_bin_s: float = 10.0,
     quality_tiers: tuple[str, ...] = ("SUA_strict", "SUA_lenient"),
     minimum_n_for_test: int = 6,
@@ -201,14 +209,42 @@ def run_publication_figure_atlas(
         if isinstance(bundle_or_derivatives, CanonicalMEABundle)
         else load_canonical_bundle(bundle_or_derivatives, verify_hashes=True)
     )
+    # When supplied, consume the exact comparison tables, including custom
+    # reducer, normalization, arm column and duplicate policy. Check the bundle
+    # binding and scientific contracts before creating any atlas outputs.
+    comparison = Path(comparison_dir).expanduser().resolve() if comparison_dir is not None else None
+    reducer, arm, exclude_duplicates = "median", "treatment_arm", True
+    primary_shift = "firing_rate_hz_log2fc_vs_baseline"
+    source = {}
+    if comparison is not None:
+        target = Path(output_dir).expanduser().resolve()
+        if target == comparison or target in comparison.parents or comparison in target.parents:
+            raise ValueError("Atlas and comparison require separate output directories.")
+        valid, issues = validate_custom_analysis_dir(comparison, bundle.derivatives)
+        if not valid:
+            raise ValueError(f"Comparison validation failed: {issues[:2]}")
+        manifest = json.loads((comparison / "run_manifest.json").read_text(encoding="utf-8"))
+        if manifest.get("command") != "downstream:unified-cohort-comparison":
+            raise ValueError("--comparison-dir requires a unified comparison.")
+        config = manifest["config"]
+        quality_tiers = tuple(config["quality_tiers"])
+        minimum_n_for_test = int(config["minimum_n_for_test"])
+        reducer, arm = config["entity_reducer"], config["arm_column"]
+        exclude_duplicates = config["exclude_duplicate_candidates"]
+        method = comparison / "comparison_methodology_lock.json"
+        primary_shift = json.loads(method.read_text(encoding="utf-8"))["primary_firing_rate_shift_column"]
+        source = {"comparison_methodology_lock_sha256": full_sha256(method),
+                  "comparison_manifest_sha256": full_sha256(comparison / "run_manifest.json")}
     ev_all = _events_with_phase(bundle.events)
+    if ev_all.duplicated(["recording_id", "phase"]).any():
+        raise ValueError("Repeated phase names require distinct phase labels per dose and washout.")
     phases_ordered = list(dict.fromkeys(ev_all.sort_values("start_s")["phase"].astype(str)))
 
     # 1) Measure complete unit x event features + waveform + network metrics across all recordings
     unit_parts: list[pd.DataFrame] = []
     wf_parts: list[pd.DataFrame] = []
     tpl_parts: list[pd.DataFrame] = []
-    cqc_parts: list[pd.DataFrame] = []
+    network_ids: dict[str, list[str]] = {}
     net_parts: list[pd.DataFrame] = []
     edge_parts: list[pd.DataFrame] = []
     sua_counts: dict[str, int] = {}
@@ -218,8 +254,6 @@ def run_publication_figure_atlas(
         trains = bundle.unit_spike_trains(rid, quality_tiers=quality_tiers, clean_only=True)
         sua_counts[str(rid)] = len(trains)
         qc = bundle.channel_qc(rid)
-        if qc is not None and not qc.empty:
-            cqc_parts.append(qc.assign(recording_id=str(rid)))
         good_ch = (
             tuple(qc.loc[qc["is_good"].astype(bool), "channel_id"].astype(str))
             if qc is not None and not qc.empty and {"channel_id", "is_good"} <= set(qc.columns)
@@ -244,6 +278,7 @@ def run_publication_figure_atlas(
             unit_parts.append(measured)
 
         wf_r = _unit_coords_frame(bundle, rid, quality_tiers)
+        wf_r = wf_r.loc[wf_r["unit_id"].isin({str(u) for u in trains})]
         if not wf_r.empty:
             wf_parts.append(wf_r)
         tpl_path = bundle._artifact_path(rid, "template_waveforms")
@@ -255,41 +290,21 @@ def run_publication_figure_atlas(
             if not tpl_df.empty:
                 if "recording_id" not in tpl_df.columns:
                     tpl_df["recording_id"] = str(rid)
-                tpl_parts.append(tpl_df)
+                keys = ["recording_id", "unit_id"]
+                tpl_df[keys] = tpl_df[keys].astype(str)
+                tpl_parts.append(tpl_df.merge(wf_r[keys], on=keys, how="inner", validate="many_to_one"))
 
         # Network & pairwise distance STTC for Figure 4
-        if len(trains) >= 2 and not rec_ev.empty:
-            sp_rows = [
-                pd.DataFrame({"recording_id": str(rid), "unit_id": str(u), "time_s": np.asarray(t, dtype=float)})
-                for u, t in trains.items()
-                if len(t) > 0
-            ]
-            sp_df = pd.concat(sp_rows, ignore_index=True) if sp_rows else pd.DataFrame(columns=["recording_id", "unit_id", "time_s"])
-            net_cfg = {
-                "sttc_dt_s": 0.02,
-                "sttc_min_spikes": 5,
-                "sttc_min_spikes_per_event": 5,
-                "sttc_min_spikes_total": 5,
-                "sttc_node_scope": "recording",
-                "max_pairs": max(200_000, len(trains) * max(0, len(trains) - 1) // 2 + 1),
-                "bin_s": 0.05,
-                "burst_threshold_mad": 3.5,
-                "burst_min_duration_s": 0.10,
-                "burst_merge_gap_s": 0.15,
-                "burst_min_participants": max(2, min(3, len(trains))),
-                "burst_threshold_scope": "recording",
-            }
-            edges = compute_sttc_edges(
-                sp_df, rec_ev, net_cfg, node_column="unit_id", bad_intervals=bundle.bad_intervals(rid), pulses=bundle.pulses(rid), unit_channels=ch_map
-            )
-            bursts = detect_network_bursts(
-                sp_df, rec_ev, net_cfg, node_column="unit_id", bad_intervals=bundle.bad_intervals(rid), pulses=bundle.pulses(rid)
-            )
-            nsum, _ = summarize_network(
-                edges, bursts, descriptive_threshold=0.2, events=rec_ev, bad_intervals=bundle.bad_intervals(rid), pulses=bundle.pulses(rid)
-            )
-            if not nsum.empty:
-                net_parts.append(nsum)
+        net_trains = network_spike_trains(
+            bundle, rid, trains, quality_tiers, exclude_duplicates=exclude_duplicates
+        )
+        network_ids[str(rid)] = sorted(map(str, net_trains))
+        edge_tables: list[pd.DataFrame] = []
+        net_parts.append(recording_network_summary(
+            rid, net_trains, rec_ev, bundle.bad_intervals(rid), bundle.pulses(rid),
+            bundle.recording_duration_s(rid), ch_map, edge_tables=edge_tables,
+        ))
+        for edges in edge_tables:
             if not edges.empty and not wf_r.empty:
                 x_c = "unit_x_um" if "unit_x_um" in wf_r.columns else ("x_um" if "x_um" in wf_r.columns else None)
                 y_c = "unit_y_um" if "unit_y_um" in wf_r.columns else ("y_um" if "y_um" in wf_r.columns else None)
@@ -346,6 +361,29 @@ def run_publication_figure_atlas(
         if n_cols:
             subj_df = subj_df.merge(net_subj[[*j_keys, *n_cols]], on=j_keys, how="left")
 
+    if comparison is not None:
+        if network_ids != manifest["extra"]["network_unit_ids"]:
+            raise ValueError("Network eligibility differs from the selected comparison.")
+        locked = pd.read_parquet(comparison / "unified_subject_summary.parquet")
+        unit_norm = pd.read_parquet(comparison / "unified_unit_features.parquet")
+        # Check recomputed network values by the same inference-unit reducer.
+        network_summary = engine.aggregate_to_inference_units(
+            net_df, label_column="phase", reducer=reducer,
+            passthrough_recording_cols=(arm,) if arm in bundle.recordings else (),
+        )
+        keys = ["inference_unit_id", "inference_unit_type", "group", "analysis_label"]
+        if arm in locked:
+            keys.append(arm)
+        metrics = ["mean_sttc", "network_bursts_per_min"]
+        try:
+            pd.testing.assert_frame_equal(
+                network_summary.set_index(keys)[metrics].sort_index(),
+                locked.set_index(keys)[metrics].sort_index(), check_dtype=False, atol=1e-10, rtol=1e-9,
+            )
+        except AssertionError as exc:
+            raise ValueError("Recomputed network differs from the selected comparison.") from exc
+        subj_df = locked
+
     # Select representative recording (explicit or highest curated SUA count)
     if representative_recording_id is not None:
         if str(representative_recording_id) not in set(bundle.recording_ids):
@@ -363,7 +401,9 @@ def run_publication_figure_atlas(
         command="playbook:publication-figure-atlas",
         quality_tiers=quality_tiers,
         minimum_n_for_test=minimum_n_for_test,
-        config={"representative_recording_id": rep_rid, "psth_bin_s": float(psth_bin_s)},
+        arm_column=arm,
+        config={"representative_recording_id": rep_rid, "psth_bin_s": float(psth_bin_s),
+                "exclude_duplicate_candidates": exclude_duplicates, "entity_reducer": reducer},
     ) as session:
         session.write_table("atlas_unit_event_features", unit_norm)
         session.write_table("atlas_subject_phase_summary", subj_df)
@@ -388,16 +428,31 @@ def run_publication_figure_atlas(
         # Figure 2: Waveform Morphology & Spatial Array Atlas
         wf_all = pd.concat(wf_parts, ignore_index=True) if wf_parts else pd.DataFrame()
         tpl_all = pd.concat(tpl_parts, ignore_index=True) if tpl_parts else None
-        cqc_rep = bundle.channel_qc(rep_rid)
-        fig2_paths, _ = plot_waveform_and_array_atlas(
-            session.output_dir,
-            "fig2_waveform_morphology_and_array_map",
-            waveform_features_df=wf_all,
-            template_waveforms_df=tpl_all,
-            channel_qc_df=cqc_rep,
-            unit_rates_df=unit_norm,
+        # Keep one spatial coordinate system per figure. Use the same
+        # representative recording as Figure 1 for the unsuffixed output.
+        keys = ["recording_id", "unit_id"]
+        if not wf_all.empty:
+            session.write_table("atlas_waveform_units", wf_all[keys])
+        session.set_extra(
+            network_unit_ids=network_ids,
+            network_config_by_recording={rid: comparison_network_config(len(ids)) for rid, ids in network_ids.items()},
+            **source,
         )
-        all_figures.extend(fig2_paths)
+        for i, rid in enumerate(bundle.recording_ids):
+            if wf_all.empty:
+                break
+            wf_sub = wf_all.loc[wf_all["recording_id"] == str(rid)]
+            if wf_sub.empty:
+                continue
+            tpl_sub = None if tpl_all is None else tpl_all.loc[tpl_all["recording_id"] == str(rid)]
+            suffix = "" if rid == rep_rid else f"_recording_{i + 1}"
+            fig2_paths, _ = plot_waveform_and_array_atlas(
+                session.output_dir, "fig2_waveform_morphology_and_array_map" + suffix,
+                waveform_features_df=wf_sub, template_waveforms_df=tpl_sub,
+                channel_qc_df=bundle.channel_qc(rid),
+                unit_rates_df=unit_norm.loc[unit_norm["recording_id"].astype(str) == str(rid)],
+            )
+            all_figures.extend(fig2_paths)
 
         # Figure 3: 2x2 Unified Multi-Group / Multi-Arm Dashboard
         fig3_paths = plot_unified_group_comparison_grid(
@@ -405,7 +460,8 @@ def run_publication_figure_atlas(
             "fig3_unified_group_comparison",
             subj_df,
             x_order=phases_ordered,
-            methodology_summary=f"Uniform Okabe-Ito Palette | {engine.inference_unit_type}-level aggregation | N={subj_df['inference_unit_id'].nunique()}",
+            arm_col=arm, primary_shift=primary_shift,
+            methodology_summary=f"Reducer={reducer} | {engine.inference_unit_type}-level aggregation | N={subj_df['inference_unit_id'].nunique()}",
         )
         all_figures.extend(fig3_paths)
 
@@ -427,12 +483,18 @@ def run_publication_figure_atlas(
             f"- **Cohort Size**: `{subj_df['inference_unit_id'].nunique()}` `{engine.inference_unit_type}`(s) across `{len(bundle.recording_ids)}` recording(s)",
             "- **Visual Inspection Checklist**: Open every `.png` under `figures/` to verify zero overlapping legends, crisp tick labels, consistent Okabe-Ito group colors, and explicit `n=` sample sizes.",
             "",
-            "## Generated Figures (300 DPI PNG + Vector SVG)",
+            f"Figure 2 separates recordings. Network duplicate exclusion is {exclude_duplicates}.",
+            network_method_note(),
+            f"Comparison method SHA-256 {source.get('comparison_methodology_lock_sha256', 'standalone atlas')}",
+            "## Generated Figures (300 DPI PNG + SVG with rasterized dense spike marks)",
             "",
             *[f"- `{Path(p).name}`" for p in all_figures],
             "",
         ]
         session.write_markdown("report.md", "\n".join(report_lines))
+        session.set_extra(output_sha256={
+            p.name: full_sha256(p) for p in session.output_dir.iterdir() if p.suffix in {".csv", ".parquet"}
+        })
         session.finalize(validate=True, strict=True)
 
     return {
@@ -450,6 +512,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--derivatives", required=True, help="Path to locked project derivatives/ directory")
     parser.add_argument("--output-dir", required=True, help="Output directory for publication figures and source tables")
+    parser.add_argument("--comparison-dir", help="Reuse a verified comparison and its locked analysis settings")
     parser.add_argument("--recording-id", default=None, help="Optional representative recording for Raster+PSTH panel")
     parser.add_argument("--psth-bin-s", type=float, default=10.0)
     parser.add_argument("--quality-tiers", default="SUA_strict,SUA_lenient")
@@ -461,6 +524,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.derivatives,
         args.output_dir,
         representative_recording_id=args.recording_id,
+        comparison_dir=args.comparison_dir,
         psth_bin_s=args.psth_bin_s,
         quality_tiers=tiers,
         minimum_n_for_test=args.minimum_n_for_test,

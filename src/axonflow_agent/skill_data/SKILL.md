@@ -36,6 +36,8 @@ This skill pairs **deterministic, bit-identical upstream signal processing** (vi
    - **Stimulus Source** (if evoked): H5 internal `/events`, regular train specs (`start_time`, `frequency_hz`, `n_pulses`), or external TTL CSV.
    - **Prespecified Primary View**: If comparing W/A/P/E/T unit strata across groups, record the primary view *before* inspecting group differences (`auto` is prohibited).
 
+Check `Phases.phase_source` and `review_note`. Keep all generated rows pending until the experimenter verifies the compound, dose, stable baseline and switches. Preserve a distinct phase label for every exposure and washout per recording. Set `confirm_status` to `confirmed` for reviewed rows only and rerun precheck. Do not freeze pending sheets.
+
 ### Gate 2 — Pre-Sorting QC, Drift & Reference Co-Pilot (Minutes, CPU)
 Run:
 ```bash
@@ -51,7 +53,9 @@ Run:
 ```bash
 mea upstream <project>
 ```
-- When the run pauses for manual waveform curation (`spike_waveform_review.html`), **STOP and ask the user to inspect the HTML page and export `manual_waveform_review.csv`**. If running on a headless remote Linux GPU server, provide the exact `scp <user>@<host>:<project>/derivatives/group/<sorter>/waveform_review/spike_waveform_review.html .` download command so the researcher can open the single-file HTML locally, click to exclude bad units, export `manual_waveform_review.csv`, and `scp` it back.
+- Before handoff, run `axonflow-agent review-qc --review-dir <project>/derivatives/group/<sorter>/waveform_review` on the export folder. Report the absolute HTML path, candidate counts, missing evidence, short-recording count floor, differing SNR channels and any timing alerts with their recording and unit IDs. The report reads the exported evidence only. Keep the full set of candidates pending for human review. If this is a legacy page, identify missing evidence explicitly and preserve its index and browser drafts.
+- When the run pauses for manual waveform curation (`spike_waveform_review.html`), **STOP and ask the user to inspect the HTML page and export `manual_waveform_review.csv`**. If running on a headless remote Linux GPU server, provide the exact `scp <user>@<host>:<project>/derivatives/group/<sorter>/waveform_review/spike_waveform_review.html .` download command so the researcher can open the single-file HTML locally, choose Retain (R) or Exclude (E) on every candidate, enter a reviewer name, export `manual_waveform_review.csv`, and `scp` it back.
+- New offline reviews start pending. P finds missed units across all recordings. J/K navigate, U undoes a decision. Filters expose KS MUA, short ISI, incomplete duplicate checks and waveform warnings. Expand each card to inspect available spatial, timing and isolation evidence. Keep uncertain units for the reviewer to decide. Preserve the original index and page fingerprint with the CSV. Reviewer notes are optional.
 - **Hard Prohibition**: Never fabricate a review CSV on the user's behalf and never pass `--ignore-manual-curation` unless the user explicitly instructs you in writing to bypass manual curation for an exploratory smoke test.
 - Once the user provides the CSV, lock the Canonical MEA Bundle (automatically computes per-recording `unit-features` AND `network` burst/STTC tables by default):
 ```bash
@@ -67,7 +71,8 @@ Once `derivatives/bundle_lock.json` is frozen, **NEVER guess group names, phase 
    axonflow-agent inspect --derivatives <project>/derivatives
    ```
    Report the exact discovered `groups`, `treatment_arms`, biological replicate counts $N$ per cell, pairing topology, multi-dose phase list, 0-SUA slices, pulse count, and LFP eligibility. Use the pre-filled commands emitted by `inspect`:
-   - If a cohort has multiple drug phases, pass `--drug-phase all` (`sliding-pkpd`) or `--post-phase all` (`rescue-screen`), or isolate one named phase.
+   - Check `drug_phase_coverage` in the inspection output. Use `sliding-pkpd --drug-phase all` for matched recording subsets and validate the parent directory. Review omitted recordings and phase-specific sample sizes. Rescue requires verified disease and control roles, an available vehicle and shared post-treatment phases. Use `--post-phase all` only when these requirements hold. Never infer a positive-control role from the compound name alone.
+   - When a comparison exists, pass its directory as `plot-atlas --comparison-dir`. Verify the comparison lock digest, curated waveform IDs and network populations. Preserve stale review overrides and unknown scan coverage in Methods.
    - If biological replicate counts are $4 \le N < 6$, disclose the small-$N$ caveat clearly and pass `--minimum-n-for-test 4` only when appropriate (never fabricate p-values for $N < 4$).
 
 2. **Step 4.2 — Mandatory Unified Methodology Lock for Cross-Group Comparisons**:

@@ -31,6 +31,8 @@ from maxone_mea.downstream import (
     detrend_rundown,
     load_canonical_bundle,
 )
+from maxone_mea.downstream.preflight import drug_phase_coverage
+from maxone_mea.downstream.preflight import is_drug_window as _is_drug_window
 from maxone_mea.provenance import write_run_manifest
 from scipy.optimize import curve_fit
 
@@ -171,40 +173,6 @@ def _clean_text(val: object) -> str:
     except (TypeError, ValueError):
         pass
     return str(val).strip()
-
-
-def _is_drug_window(row: pd.Series) -> bool:
-    role = _clean_text(row.get("role")).lower()
-    phase = _clean_text(row.get("phase")).lower()
-    if role in {"drug", "treatment", "intervention", "pretreatment_blocker", "blocker"}:
-        return True
-    if role in {
-        "baseline",
-        "settle",
-        "equilibration",
-        "pre_baseline_settle",
-        "washout",
-        "recovery",
-        "viability_positive_control",
-        "challenge_depolarizing",
-    }:
-        return False
-    if phase.startswith(
-        (
-            "baseline",
-            "settle",
-            "pre_baseline_settle",
-            "equilibration",
-            "washout",
-            "recovery",
-            "viability",
-            "high_k",
-            "highk",
-            "kcl",
-        )
-    ):
-        return False
-    return phase.startswith(("drug", "treatment", "ket", "cmpd", "blocker", "dose", "veh", "saline", "acsf"))
 
 
 def _is_washout_window(row: pd.Series) -> bool:
@@ -1554,6 +1522,7 @@ def run_sliding_window_pkpd(
     drug_phase: str | None = None,
     quality_tiers: tuple[str, ...] = ("SUA_strict", "SUA_lenient"),
     minimum_n_for_test: int = 6,
+    _phase_recordings: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """Run mask-exact sliding-window PK/PD kinetics and subject-level inference."""
     drug_phase = str(drug_phase).strip() if drug_phase is not None and str(drug_phase).strip() else None
@@ -1564,59 +1533,86 @@ def run_sliding_window_pkpd(
     )
     # Multi-dose convenience mode: `--drug-phase all` analyzes every distinct drug phase cleanly
     if drug_phase is not None and drug_phase.lower() == "all":
-        ev_all_d = bundle.events.copy()
-        if "phase" not in ev_all_d.columns:
-            ev_all_d["phase"] = ev_all_d["condition"]
-        if "role" not in ev_all_d.columns:
-            ev_all_d["role"] = ""
-        drug_phases_found: list[str] = []
-        for er in ev_all_d.sort_values("start_s").itertuples(index=False):
-            ph_s = _clean_text(er.phase) or _clean_text(er.condition)
-            rl_s = _clean_text(er.role)
-            if _is_drug_window(pd.Series({"role": rl_s, "phase": ph_s})) and ph_s not in drug_phases_found:
-                drug_phases_found.append(ph_s)
+        coverage = drug_phase_coverage(bundle.events)
+        drug_phases_found = list(coverage)
+        for label, ids in coverage.items():
+            if len(set(ids)) != len(ids):
+                raise ValueError(f"Repeated dose label {label!r}. Assign distinct phase names per recording.")
         if not drug_phases_found:
             raise ValueError("No drug phases discovered for `--drug-phase all`.")
         if len(drug_phases_found) == 1:
             drug_phase = drug_phases_found[0]
+            _phase_recordings = tuple(coverage[drug_phase])
         else:
-            out_root = _validate_safe_output_dir(output_dir, bundle.derivatives)
-            out_root.mkdir(parents=True, exist_ok=True)
-            per_phase_res: dict[str, Any] = {}
-            kin_parts: list[pd.DataFrame] = []
-            for d_ph in drug_phases_found:
-                safe_ph = "".join(ch if ch.isalnum() or ch in "._-+" else "_" for ch in d_ph)
-                sub_out = out_root / f"phase_{safe_ph}"
-                r_p = run_sliding_window_pkpd(
-                    bundle,
-                    sub_out,
-                    window_s=window_s,
-                    step_s=step_s,
-                    min_valid_fraction=min_valid_fraction,
-                    detrend_method=detrend_method,
-                    vehicle_arm=vehicle_arm,
-                    drug_phase=d_ph,
-                    quality_tiers=quality_tiers,
-                    minimum_n_for_test=minimum_n_for_test,
+            target = _validate_safe_output_dir(output_dir, bundle.derivatives)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            out_root = Path(tempfile.mkdtemp(prefix=f".{target.name}.staging_", dir=target.parent))
+            children: dict[str, str] = {}
+            try:
+                per_phase_res: dict[str, Any] = {}
+                kin_parts: list[pd.DataFrame] = []
+                for d_ph in drug_phases_found:
+                    safe_ph = "".join(ch if ch.isalnum() or ch in "._-+" else "_" for ch in d_ph)
+                    sub_out = out_root / f"phase_{safe_ph}"
+                    if sub_out.exists():
+                        raise ValueError("Drug phase names collide after conversion to safe directory names.")
+                    r_p = run_sliding_window_pkpd(
+                        bundle,
+                        sub_out,
+                        window_s=window_s,
+                        step_s=step_s,
+                        min_valid_fraction=min_valid_fraction,
+                        detrend_method=detrend_method,
+                        vehicle_arm=vehicle_arm,
+                        drug_phase=d_ph,
+                        _phase_recordings=tuple(coverage[d_ph]),
+                        quality_tiers=quality_tiers,
+                        minimum_n_for_test=minimum_n_for_test,
+                    )
+                    per_phase_res[d_ph] = r_p
+                    children[d_ph] = sub_out.name
+                    sk_p = pd.read_parquet(sub_out / "subject_pkpd_kinetics.parquet")
+                    sk_p.insert(0, "drug_phase_tested", d_ph)
+                    kin_parts.append(sk_p)
+                combined_kin = _safe_concat(kin_parts)
+                _write_pair(out_root, "multi_phase_subject_pkpd_kinetics", combined_kin)
+                (out_root / "report.md").write_text(
+                    "# Multi-Phase Sliding-Window PK/PD Summary (`--drug-phase all`)\n\n"
+                    + f"- Drug phases analyzed separately: `{drug_phases_found}`\n\n"
+                    + "```text\n"
+                    + combined_kin.to_string(index=False)
+                    + "\n```\n",
+                    encoding="utf-8",
                 )
-                per_phase_res[d_ph] = r_p
-                sk_p = pd.read_parquet(sub_out / "subject_pkpd_kinetics.parquet")
-                sk_p.insert(0, "drug_phase_tested", d_ph)
-                kin_parts.append(sk_p)
-            combined_kin = _safe_concat(kin_parts)
-            _write_pair(out_root, "multi_phase_subject_pkpd_kinetics", combined_kin)
-            (out_root / "report.md").write_text(
-                "# Multi-Phase Sliding-Window PK/PD Summary (`--drug-phase all`)\n\n"
-                + f"- Drug phases analyzed separately: `{drug_phases_found}`\n\n"
-                + "```text\n"
-                + combined_kin.to_string(index=False)
-                + "\n```\n",
-                encoding="utf-8",
-            )
+                for result in per_phase_res.values():
+                    result["output_dir"] = str(result["output_dir"]).replace(str(out_root), str(target))
+                    if "figures" in result:
+                        result["figures"] = [str(p).replace(str(out_root), str(target)) for p in result["figures"]]
+                for child in children.values():
+                    child_path = out_root / child / "run_manifest.json"
+                    child_doc = json.loads(child_path.read_text(encoding="utf-8"))
+                    extra = child_doc.get("extra", {})
+                    if "figures" in extra:
+                        extra["figures"] = [str(p).replace(str(out_root), str(target)) for p in extra["figures"]]
+                        child_path.write_text(json.dumps(child_doc, indent=2) + "\n", encoding="utf-8")
+                from maxone_mea.provenance import full_sha256
+                write_run_manifest(
+                    out_root / "run_manifest.json", command="playbook:multi-phase-pkpd",
+                    inputs=[bundle_lock_path(bundle.derivatives)],
+                    config={"quality_tiers": list(quality_tiers), "minimum_n_for_test": minimum_n_for_test,
+                            "phases": drug_phases_found},
+                    extra={"phase_runs": children,
+                           "child_manifest_sha256": {p: full_sha256(out_root / d / "run_manifest.json")
+                                                     for p, d in children.items()}},
+                )
+                _commit_staged_directory(out_root, target)
+            finally:
+                if out_root.exists():
+                    shutil.rmtree(out_root, ignore_errors=True)
             return {
                 "playbook": "sliding_window_pkpd",
                 "mode": "multi_phase_all",
-                "output_dir": str(out_root),
+                "output_dir": str(target),
                 "drug_phases_analyzed": drug_phases_found,
                 "per_phase_results": per_phase_res,
             }
@@ -1628,7 +1624,9 @@ def run_sliding_window_pkpd(
         eff_step_s = float(window_s if step_s is None else step_s)
         overlapping_windows = eff_step_s < float(window_s) - 1e-9
 
-        event_anchor = BaselineAnchor.from_events(bundle.events)
+        selected = tuple(bundle.recording_ids) if _phase_recordings is None else _phase_recordings
+        selected_events = bundle.events.loc[bundle.events["recording_id"].astype(str).isin(selected)]
+        event_anchor = BaselineAnchor.from_events(selected_events)
         base_parent_keys = set(
             zip(
                 event_anchor.baseline_events["recording_id"].astype(str),
@@ -1643,7 +1641,7 @@ def run_sliding_window_pkpd(
         declared_windows_by_recording: dict[str, list[str]] = {}
         dup_excl_keys: set[tuple[str, str]] = set()
 
-        for rec_id in bundle.recording_ids:
+        for rec_id in selected:
             measured, rec_base, proto_base, proto_wash, declared_ids, rec_dups = (
                 _measure_recording_sliding_windows(
                     bundle,
@@ -1740,10 +1738,12 @@ def run_sliding_window_pkpd(
         report_lines = [
             "# Multi-Scale Sliding-Window PK/PD Kinetics",
             "",
-            f"- Inference unit: `{engine.inference_unit_type}` (N recordings = {len(bundle.recording_ids)}, sliding window = {float(window_s):g}s, step = {eff_step_s:g}s)",
+            f"- Inference unit: `{engine.inference_unit_type}` (N recordings = {len(selected)}, sliding window = {float(window_s):g}s, step = {eff_step_s:g}s)",
             f"- Rundown detrending applied: `{applied_detrend}` (`effect_column={effect_col}`)",
             "- Non-estimable windows (`valid_fraction < min_valid_fraction`) are preserved as NaN and excluded from epoch/kinetics aggregation.",
             "",
+            f"- Included recordings: {', '.join(sorted(selected))}",
+            f"- Omitted without this phase: {', '.join(sorted(set(bundle.recording_ids) - set(selected))) or 'none'}",
             "## Subject PK/PD Kinetics Summary",
             "",
             *(
@@ -1773,7 +1773,11 @@ def run_sliding_window_pkpd(
             },
             extra={
                 "inference_unit_type": engine.inference_unit_type,
-                "n_recordings": len(bundle.recording_ids),
+                "n_recordings": len(selected),
+                "declared_subset_scope": {
+                    "recordings": sorted(selected),
+                    "rationale": f"Use only recordings with the requested drug phase {drug_phase!r}."
+                },
                 "detrend_method_applied": applied_detrend,
                 "effect_column": effect_col,
                 "declared_windows_by_recording": declared_windows_by_recording,

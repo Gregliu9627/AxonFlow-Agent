@@ -42,6 +42,15 @@ Use strict and lenient quality tiers as explicit labels. Preserve:
 Show strict/lenient composition in source data. Do not hide the effect of
 curation thresholds.
 
+### Review diagnostics before bundle lock
+
+Run `axonflow-agent review-qc --review-dir REVIEW_DIR --json` to verify the three exported files against the manifest and summarize them. This step never creates decisions. Distinguish missing evidence from zero observed overlap. Report the candidate ID, the recording and the page number together.
+
+- The main trace uses the largest peak-to-peak channel. The tier SNR can come from another channel. Report both values with their channels. A missing display-channel denominator stays unavailable.
+- Check the event count required for strict selection against the valid exposure. Short records can exclude stable low-rate cells. A missing amplitude cutoff limits assessment of completeness.
+- Compare signed single snippets, median, template, peak offset and the pre-AP trace when available. Weak recovery, positive-first morphology or a narrow valley alone do not justify exclusion or a cell-type label.
+- Inspect overlap in both directions and compare the time-shift control and means of matching and remaining snippets. Nearby correlated neurons and network bursts can produce coincidences. A timing warning does not authorize a deletion or merge. The template similarity panel may select a different peer.
+
 ## 3. Waveform-based clustering
 
 The bundled generic pipeline derives waveform features including:

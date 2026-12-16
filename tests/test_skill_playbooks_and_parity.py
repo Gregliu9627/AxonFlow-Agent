@@ -2442,7 +2442,10 @@ def test_v207_pypi_packaging_cli_and_playbook_scientific_hardening(tmp_path: Pat
     freeze_canonical_bundle(deriv_p1, sorter="kilosort4")
 
     out_p1 = tmp_path / "out_p1_v207"
-    sni_ketamine_rescue_screen.run_sni_ketamine_rescue_screen(deriv_p1, out_p1, minimum_n_for_test=4)
+    # This simulated assay specifies Ketamine as its positive reference.
+    sni_ketamine_rescue_screen.run_sni_ketamine_rescue_screen(
+        deriv_p1, out_p1, minimum_n_for_test=4, reference_rescue_arm="Ketamine"
+    )
     audit_1 = json.loads((out_p1 / "disease_rescue_model_audit.json").read_text(encoding="utf-8"))
     assert audit_1["baseline_imputation_scope"] == "fold_local_class_balanced_blind_midpoint"
     assert audit_1["baseline_imputed_cells_by_feature"].get("mean_sttc", 0) == 1

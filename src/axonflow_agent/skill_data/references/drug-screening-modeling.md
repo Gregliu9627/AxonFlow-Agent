@@ -2,6 +2,8 @@
 
  Use this framework when analyzing replicated disease cohorts (e.g., `Sham` vs `SNI` neuropathic pain / depression brain slices) with a positive-control therapeutic intervention (`Ketamine`) and candidate compounds.
 
+The example below assumes that the experimental protocol identifies Ketamine as the positive reference. Specify `--reference-rescue-arm Ketamine` only in that design. Automatic selection recognizes a unique explicitly named reference arm. It leaves molecule names unassigned. Without a reference, the model omits the reference-vector term and cannot report reference-normalized scores. Check the resolved arm and weights in `disease_rescue_model_audit.json`.
+
 ## 1. Experimental & Spatial Boundaries
 
 1. **Minimum 4-Arm Cohort Structure**: `Sham + Vehicle`, `SNI + Vehicle`, `SNI + Ketamine` (positive rescue reference), and ideally `Sham + Ketamine` (to test disease specificity vs state-independent shift), plus `SNI + Candidate_X`.

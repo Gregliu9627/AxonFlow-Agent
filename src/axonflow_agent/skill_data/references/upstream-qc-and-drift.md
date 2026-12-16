@@ -1,5 +1,14 @@
 # Upstream QC, Saturation Demotion, MUA Drift & Referencing Guide
 
+### Check acquisition format and channel identity
+
+- For multi-stream MaxTwo files, use the well and recording IDs reported by the reader. Set `input.reader_kwargs.stream_id` and, if necessary, `input.reader_kwargs.rec_name` in the project configuration. Keep each selection in its own output directory.
+- Check `0 < preprocessing.freq_min_hz < preprocessing.freq_max_hz < sampling_rate_hz / 2` before sorting. A 10 kHz recording requires a cutoff below 5 kHz. Record the chosen band and its rationale.
+- For legacy MaxOne 20160704 data, compare the mapped electrode count with the extractor output. The 1,028 rows of `/sig` include auxiliary and clock data. Channel IDs can have gaps. Report detections outside the sampled clock and those without a matching electrode separately.
+- When an NWB file contains only detected spikes, preserve the recorded time origin. Timing relative to the first spike cannot establish recording onset or a drug switch. Label channel pairs as electrode MUA. Single-unit inference still requires raw waveforms, human review and a verified lock.
+
+If the voltage scan reports `adc_resolution_limited`, the only common-mode shift in that bin was at most one ADC count relative to the median baseline. Keep these bins available for review and avoid attributing the shift to movement. Check `voltage_scan_hpf_applied_s` against the scan duration. Short scan chunks may use median centering alone for this diagnostic even when a high-pass frequency was configured.
+
 ## 1. Two-Stage Closed-Loop Channel QC (`artifacts.py`)
 
 Sampled QC (`qc.py`, ~6.5 s across uniform chunks + condition midpoints) catches dead, flat, or continuously noisy electrodes quickly, but cannot see an electrode that begins hitting ADC rails (`0 / 1023`) or analog front-end flat-tops (`flat_top_clipping`) halfway through a 90-minute recording.

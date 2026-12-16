@@ -8,6 +8,13 @@ Simply open your preferred AI chat client, point to your local folder of raw `.h
 
 ---
 
+## Protocol and output checks
+
+- Verify recording IDs, animal IDs, settling periods, drug identities, concentrations and switch times in the lab log. Review `Phases.review_note`, mark each reviewed row `confirmed` in `Phases.confirm_status` and rerun precheck before freezing. Unreviewed sheets are limited to exploratory QC.
+- Read the recording coverage in `inspect`. Group order and compound names cannot establish a healthy, disease or rescue reference group. Specify the intended control arms. Only run rescue screening with shared post-treatment phases.
+- Use `sliding-pkpd --drug-phase all` to run each dose on its matching recordings. Check included and omitted IDs in the child reports. Pass the parent directory to `validate` to check all children and the combined kinetics.
+- For matched figures use `plot-atlas --comparison-dir` pointing at a validated comparison from the same bundle. The locked tiers, arm column, reducer and duplicate policy take precedence. Figure 2 separates arrays by recording. Read `atlas_waveform_units.csv` and `run_manifest.json` for plotted and network populations. Regenerate old comparisons and atlases without the new checksums before validation.
+
 ## 1. End-to-End Analysis Workflow
 
 ![AxonFlow-Agent End-to-End HD-MEA Research Workflow](https://raw.githubusercontent.com/Gregliu9627/AxonFlow-Agent/main/assets/workflow_overview.svg)
@@ -103,6 +110,10 @@ Once a project has a locked `PROJECT/derivatives/bundle_lock.json`, you can exec
 
 ```bash
 # Option 1: Unified CLI installed from PyPI
+# Before manual review, verify the offline export and summarize the evidence
+axonflow-agent review-qc --review-dir PROJECT/derivatives/group/kilosort4/waveform_review
+
+# After bundle lock
 axonflow-agent inspect --derivatives PROJECT/derivatives
 
 axonflow-agent compare \
@@ -111,6 +122,7 @@ axonflow-agent compare \
 
 axonflow-agent plot-atlas \
   --derivatives PROJECT/derivatives \
+  --comparison-dir PROJECT/custom_analysis/unified_comparison \
   --output-dir PROJECT/custom_analysis/publication_atlas
 
 axonflow-agent sliding-pkpd \
@@ -124,6 +136,7 @@ axonflow-agent spatial-coupling \
 
 axonflow-agent rescue-screen \
   --derivatives PROJECT/derivatives \
+  --reference-rescue-arm Ketamine \
   --output-dir PROJECT/custom_analysis/rescue_screen
 
 axonflow-agent validate \
@@ -146,6 +159,7 @@ python "$SKILL_DIR/playbooks/spatial_distance_coupling.py" \
 
 python "$SKILL_DIR/playbooks/sni_ketamine_rescue_screen.py" \
   --derivatives PROJECT/derivatives \
+  --reference-rescue-arm Ketamine \
   --output-dir PROJECT/custom_analysis/rescue_screen
 
 python "$SKILL_DIR/scripts/validate_custom_analysis.py" \
@@ -158,7 +172,7 @@ python "$SKILL_DIR/scripts/validate_custom_analysis.py" \
 ## 6. Repository Structure
 
 - [`pyproject.toml`](https://github.com/Gregliu9627/AxonFlow-Agent/blob/main/pyproject.toml) — PyPI package metadata (`axonflow-agent==2.0.8`, pinning `axonflow-mea==2.0.8`)
-- [`src/axonflow_agent/`](https://github.com/Gregliu9627/AxonFlow-Agent/tree/main/src/axonflow_agent) — Python package, CLI (`install-skill` / `doctor` / `inspect` / `compare` / `plot-atlas` / `validate` / Playbooks), Zero-Fork validator entry point, and bundled `skill_data/`
+- [`src/axonflow_agent/`](https://github.com/Gregliu9627/AxonFlow-Agent/tree/main/src/axonflow_agent) — Python package, CLI (`install-skill` / `doctor` / `review-qc` / `inspect` / `compare` / `plot-atlas` / `validate` / Playbooks), Zero-Fork validator entry point, and bundled `skill_data/`
 - [`SKILL.md`](https://github.com/Gregliu9627/AxonFlow-Agent/blob/main/SKILL.md) — AI orchestration protocol and 5 mandatory scientific & visual self-inspection gates
 - [`agents/openai.yaml`](https://github.com/Gregliu9627/AxonFlow-Agent/blob/main/agents/openai.yaml) — Agent discovery metadata and default prompt
 - [`references/`](https://github.com/Gregliu9627/AxonFlow-Agent/tree/main/references) — 7 on-demand technical reference guides (QC & drift, stimulation & High-K+ challenges, LFP hardware gating, downstream primitive API, drug-rescue modeling, phenotype signatures, SUA taxonomy & publication figures)
