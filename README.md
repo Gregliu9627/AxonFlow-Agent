@@ -1,5 +1,7 @@
 # AxonFlow-Agent
 
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Gregliu9627/AxonFlow/blob/main/notebooks/AxonFlow_Colab_Stress_Test.ipynb)
+
 **Version 2.0.8** · Companion AI Research Agent for [AxonFlow](https://github.com/Gregliu9627/AxonFlow) (`axonflow-mea==2.0.8`) · [Output Files & Custom Downstream Guide](https://github.com/Gregliu9627/AxonFlow/blob/main/docs/OUTPUT_DATA_GUIDE.md)
 
 `AxonFlow-Agent` is a general-purpose **AI Research Agent Skill and guardrailed downstream analysis playbook package** (PyPI: `axonflow-agent`) for high-density microelectrode array (HD-MEA) electrophysiology, featuring full built-in support for MaxWell MaxOne/MaxTwo recordings and platform extensibility via SpikeInterface.
@@ -82,6 +84,11 @@ git clone https://github.com/Gregliu9627/AxonFlow-Agent.git ~/.codex/skills/axon
 # Cursor / Windsurf (workspace or global skills directory)
 git clone https://github.com/Gregliu9627/AxonFlow-Agent.git .cursor/skills/axonflow-agent
 ```
+
+### Option C: Isolated Stress Test in Google Colab (Public Real HD-MEA Datasets)
+Launch the clean-room end-to-end stress-test notebook to benchmark **AxonFlow + AxonFlow-Agent** (`doctor`, `install-skill`, `pytest`, GPU Kilosort4 / MountainSort5 sorting, `review-qc`, `inspect`, `compare`, `plot-atlas`, `sliding-pkpd`, `spatial-coupling`, and `validate`) on auto-downloaded public real HD-MEA datasets (DANDI `001132` human hippocampal slices on MaxWell HD-MEA, GIN native MaxOne/MaxTwo `.raw.h5`, DANDI `000618` SpikeForest ground truth, or DANDI `000223` primary cortical HD-MEA):
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Gregliu9627/AxonFlow/blob/main/notebooks/AxonFlow_Colab_Stress_Test.ipynb)
 
 ### Step 3: Open your AI chat client and describe your data path and study design
 Start a new chat and describe your `.h5` folder path and experimental protocol in natural language. The agent will run precheck and sorting, pause automatically at the interactive waveform curation page, and resume downstream statistical modeling and report generation once you send back the exported `manual_waveform_review.csv` path.
