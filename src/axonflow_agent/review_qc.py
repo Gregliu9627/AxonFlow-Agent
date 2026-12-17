@@ -33,6 +33,10 @@ def inspect_review(folder: Path) -> dict:
             "units": 0,
             "tiers": Counter(),
             "flags": Counter(),
+            "refractory": Counter(),
+            "shape": Counter(),
+            "time_comparisons": 0,
+            "neighbor_comparisons": 0,
             "native_pairs": 0,
             "strict_floor_hz": [],
             "short_recording": False,
@@ -64,7 +68,20 @@ def inspect_review(folder: Path) -> dict:
             r["strict_floor_hz"].append(e["floor_hz"])
         r["short_recording"] |= bool(e.get("short_recording"))
         pair = e.get("timing") or {}
+        signed = e.get("signed") or {}
+        asym = signed.get("asymmetry")
+        rp = (e.get("rp") or {}).get("status", "missing")
+        r["refractory"][rp] += 1
+        r["shape"]["measured"] += int(asym is not None)
+        r["shape"]["higher_pre_peak"] += int(asym is not None and asym < 0)
+        r["shape"]["missing"] += int(not signed)
+        r["time_comparisons"] += int((e.get("halves") or {}).get("correlation") is not None)
+        r["neighbor_comparisons"] += int(e.get("agreement") is not None)
         flags = {
+            "signed_shape_unresolved": signed.get("reason"),
+            "rp_insufficient": rp == "insufficient",
+            "rp_not_supported": rp == "not_supported",
+            "rp_unavailable": rp == "unavailable",
             "channel_difference": e.get("channel_diff"),
             "timing_overlap": pair.get("alert"),
             "trough_offset": e.get("trough_offset") or e.get("edge"),
@@ -91,6 +108,12 @@ def inspect_review(folder: Path) -> dict:
                     "display_snr": e.get("display_snr"),
                     "snr_channel": e.get("snr_channel"),
                     "snr": u.get("snr"),
+                    "asymmetry": asym,
+                    "shape_reason": signed.get("reason"),
+                    "refractory": e.get("rp"),
+                    "time_correlation": (e.get("halves") or {}).get("correlation"),
+                    "neighbor_unit": e.get("peer"),
+                    "neighbor_agreement": e.get("agreement"),
                     "timing": {
                         k: pair[k] for k in ("peer", "lag_ms", "hits", "n", "control") if k in pair
                     },
@@ -123,11 +146,26 @@ def format_report(report: dict) -> str:
             lo, hi = r["strict_floor_hz_range"]
             bounds = f"{lo:.2f}" if lo == hi else f"{lo:.2f}–{hi:.2f}"
             lines.append(f"短记录，达到严格级事件数门槛约需 {bounds} Hz")
+        shape, rp = r["shape"], r["refractory"]
+        if r["units"]:
+            lines.append(
+                f"可测原极性前后峰 {shape['measured']} 个，其中前峰较高 {shape['higher_pre_peak']} 个。"
+                f"可比较前后半程 {r['time_comparisons']} 个，可比较邻簇分离度 {r['neighbor_comparisons']} 个。"
+            )
+            lines.append(
+                f"不应期模型达到目标 {rp['supported']} 个，证据不足 {rp['insufficient']} 个，"
+                f"未达目标 {rp['not_supported']} 个，去重窗口未知 {rp['unavailable']} 个。"
+            )
+            if shape["missing"] or rp["missing"]:
+                lines.append(
+                    f"缺少峰形对照 {shape['missing']} 个，缺少不应期报告 {rp['missing']} 个。"
+                )
         for name, title in (
             ("channel_difference", "通道不同"),
             ("timing_overlap", "邻簇重合"),
             ("trough_offset", "负峰偏移"),
             ("invalid_shape", "形态指标不可用"),
+            ("signed_shape_unresolved", "原极性前后峰未判定"),
             ("below_strict_count", "低于严格级次数"),
             ("missing_cutoff", "幅度截断缺失"),
             ("snr_unavailable", "展示通道 SNR 不可用"),

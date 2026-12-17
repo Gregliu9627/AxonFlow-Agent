@@ -20,6 +20,11 @@ def write_export(folder, legacy=False, empty=False):
             "floor_hz": 2.78,
             "short_recording": True,
             "timing": {"alert": True, "hits": 28, "n": 40, "peer": "1", "lag_ms": 1.7},
+            "signed": {"asymmetry": -0.25},
+            "halves": {"correlation": 0.0},
+            "rp": {"status": "insufficient", "minimum": 1216},
+            "peer": "2",
+            "agreement": 0.0,
         }
     )
     digest = "a" * 64
@@ -70,9 +75,20 @@ def test_agent_read_only_before_review(tmp_path):
             report = json.loads(r.output)
             assert report["recordings"]["empty"]["units"] == 0
             assert report["recordings"]["a"]["flags"]["timing_overlap"] == 1
+            rec = report["recordings"]["a"]
+            assert rec["shape"]["higher_pre_peak"] == rec["shape"]["measured"] == 1
+            assert rec["time_comparisons"] == rec["neighbor_comparisons"] == 1
+            assert rec["refractory"] == {"insufficient": 1}
+            detail = report["alerts"][0]
+            assert detail["neighbor_unit"] == "2" and detail["timing"]["peer"] == "1"
+            assert detail["refractory"]["minimum"] == 1216
+            assert (
+                "rp_insufficient" in detail["flags"] and "rp_not_supported" not in detail["flags"]
+            )
             assert report["diagnostic_only"]
         else:
             assert "28/40" in r.output and "2.78 Hz" in r.output
+            assert "前峰较高 1 个" in r.output and "证据不足 1 个" in r.output
     assert {p: p.read_bytes() for p in tmp_path.iterdir()} == before
 
 
@@ -88,6 +104,8 @@ def test_agent_does_not_summarize_mixed_exports(tmp_path, filename):
 
 def test_agent_legacy_and_empty(tmp_path):
     write_export(tmp_path, legacy=True)
-    assert inspect_review(tmp_path)["recordings"]["a"]["flags"]["legacy_or_missing_evidence"] == 1
+    record = inspect_review(tmp_path)["recordings"]["a"]
+    assert record["flags"]["legacy_or_missing_evidence"] == 1
+    assert record["refractory"] == {"missing": 1} and record["shape"]["missing"] == 1
     write_export(tmp_path, empty=True)
     assert inspect_review(tmp_path)["n_units"] == 0
