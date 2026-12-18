@@ -8,7 +8,7 @@ import tempfile
 import uuid
 from pathlib import Path
 
-__version__ = "2.0.8"
+__version__ = "2.0.9"
 
 SKILL_TARGET_SUBPATHS: dict[str, tuple[str, Path]] = {
     "antigravity": ("home", Path(".agents/skills/axonflow-agent")),

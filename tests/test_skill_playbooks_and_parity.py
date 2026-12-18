@@ -150,8 +150,8 @@ def _write_curated_recording(
 # 1. Cross-Repo Version Pinning (`2.0.1`) & Deep Documentation Code-Block Audit (#16)
 # --------------------------------------------------------------------------- #
 def test_cross_repo_version_pin_and_deep_markdown_command_audit() -> None:
-    assert maxone_mea.__version__ == "2.0.8"
-    assert axonflow_agent.__version__ == "2.0.8"
+    assert maxone_mea.__version__ == "2.0.9"
+    assert axonflow_agent.__version__ == "2.0.9"
     req_text = (SKILL_ROOT / "requirements.txt").read_text(encoding="utf-8")
     assert f"axonflow-mea=={maxone_mea.__version__}" in req_text
     assert "git+https://" not in req_text
@@ -2337,7 +2337,7 @@ def test_v207_pypi_packaging_cli_and_playbook_scientific_hardening(tmp_path: Pat
     # 1) CLI --version and install-skill byte-parity with repo-root skill files
     ver_res = runner.invoke(agent_cli_app, ["--version"])
     assert ver_res.exit_code == 0
-    assert "axonflow-agent 2.0.8" in ver_res.stdout
+    assert "axonflow-agent 2.0.9" in ver_res.stdout
 
     installed_dir = tmp_path / "installed_skill"
     inst_res = runner.invoke(agent_cli_app, ["install-skill", "--dest", str(installed_dir)])
@@ -2368,7 +2368,7 @@ def test_v207_pypi_packaging_cli_and_playbook_scientific_hardening(tmp_path: Pat
         text=True,
     )
     assert proc.returncode == 0, f"pip wheel failed:\n{proc.stdout}\n{proc.stderr}"
-    wheels = sorted(wheel_dir.glob("axonflow_agent-2.0.8-*.whl"))
+    wheels = sorted(wheel_dir.glob("axonflow_agent-2.0.9-*.whl"))
     assert len(wheels) == 1, f"Expected 1 axonflow_agent wheel, found {wheels}"
     with zipfile.ZipFile(wheels[0], "r") as zf:
         names = set(zf.namelist())
@@ -2378,7 +2378,7 @@ def test_v207_pypi_packaging_cli_and_playbook_scientific_hardening(tmp_path: Pat
         top_levels = {line.strip() for line in zf.read(top_level_files[0]).decode("utf-8").splitlines() if line.strip()}
         assert top_levels == {"axonflow_agent"}
         metadata_text = zf.read(meta_files[0]).decode("utf-8")
-        assert "Requires-Dist: axonflow-mea==2.0.8" in metadata_text
+        assert "Requires-Dist: axonflow-mea==2.0.9" in metadata_text
         assert "git+https://" not in metadata_text
         assert "axonflow_agent/py.typed" in names
         assert "axonflow_agent/skill_data/SKILL.md" in names
@@ -2559,8 +2559,8 @@ def test_round1_audit_agent_cli_security_and_playbook_contracts(tmp_path: Path) 
     doc_payload = json.loads(doc_res.stdout)
     assert doc_payload["healthy"] is True
     assert doc_payload["versions_aligned"] is True
-    assert doc_payload["axonflow_agent_version"] == "2.0.8"
-    assert doc_payload["axonflow_mea_version"] == "2.0.8"
+    assert doc_payload["axonflow_agent_version"] == "2.0.9"
+    assert doc_payload["axonflow_mea_version"] == "2.0.9"
 
     pb_res = runner.invoke(agent_cli_app, ["list-playbooks", "--json"])
     assert pb_res.exit_code == 0, pb_res.stdout

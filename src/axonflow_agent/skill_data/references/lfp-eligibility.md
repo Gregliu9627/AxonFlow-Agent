@@ -99,7 +99,7 @@ a low hardware HPF.
 
 ## 5. Running the implemented LFP branch
 
-The LFP implementation lives in `maxone_mea.lfp` inside `axonflow-mea==2.0.8`, exposed as the `mea lfp` CLI command and executed automatically during `mea precheck`. It is config-driven through the `lfp:` section of bundled `default.yaml` / `maxwell_pharmacology.yaml`.
+The LFP implementation lives in `maxone_mea.lfp` inside `axonflow-mea==2.0.9`, exposed as the `mea lfp` CLI command and executed automatically during `mea precheck`. It is config-driven through the `lfp:` section of bundled `default.yaml` / `maxwell_pharmacology.yaml`.
 
 The command re-reads the recording's hardware HPF and applies the same gate:
 

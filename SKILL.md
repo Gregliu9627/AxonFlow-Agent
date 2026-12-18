@@ -1,11 +1,11 @@
 ---
 name: axonflow-agent
-description: AI research agent for MaxWell MaxOne HD-MEA pharmacology, evoked stimulation (electrical/optogenetic/high-K+), longitudinal drift diagnosis, unified multi-group cohort comparisons, and 300-DPI publication figure atlases. Powered by the locked scientific core `axonflow-mea==2.0.8` (zero algorithm fork). Use for requests involving HD-MEA analysis, MUA decline or signal drift troubleshooting, electrical/optogenetic/high-K+ challenge protocols, multi-group cohort comparison with locked methodology, SNI/disease drug-rescue scoring, sliding-window PK/PD kinetics, spatial distance-dependent STTC coupling, publication-grade raster/PSTH/waveform figures, and human-in-the-loop SUA waveform curation.
+description: AI research agent for MaxWell MaxOne HD-MEA pharmacology, evoked stimulation (electrical/optogenetic/high-K+), longitudinal drift diagnosis, unified multi-group cohort comparisons, and 300-DPI publication figure atlases. Powered by the locked scientific core `axonflow-mea==2.0.9` (zero algorithm fork). Use for requests involving HD-MEA analysis, MUA decline or signal drift troubleshooting, electrical/optogenetic/high-K+ challenge protocols, multi-group cohort comparison with locked methodology, SNI/disease drug-rescue scoring, sliding-window PK/PD kinetics, spatial distance-dependent STTC coupling, publication-grade raster/PSTH/waveform figures, and human-in-the-loop SUA waveform curation.
 ---
 
 # AxonFlow Agent (`axonflow-agent`)
 
-This skill pairs **deterministic, bit-identical upstream signal processing** (via the shared core package `axonflow-mea==2.0.8`) with **methodology-locked multi-group comparisons and publication-grade downstream modeling** built strictly on invariant-enforcing primitives (`maxone_mea.downstream`).
+This skill pairs **version-locked upstream signal processing** (via the shared core package `axonflow-mea==2.0.9`) with **methodology-locked multi-group comparisons and publication-grade downstream modeling** built strictly on invariant-enforcing primitives (`maxone_mea.downstream`).
 
 > **Zero-Fork Rule**: Never write ad-hoc raw-H5 filtering, homemade spike sorters, or unmasked rate calculations. Upstream always runs through `mea` (`maxone_mea.cli`) to produce a hash-locked `derivatives/bundle_lock.json`. All personalized downstream scripts must consume `load_canonical_bundle()` + `CustomAnalysisSession` + `maxone_mea.downstream` primitives (including `maxone_mea.downstream.plotting`), then pass `scripts/validate_custom_analysis.py`.
 
@@ -22,7 +22,7 @@ This skill pairs **deterministic, bit-identical upstream signal processing** (vi
 
 ### Runtime Environment & Path Discovery (Stateless Subshells)
 - Each agent terminal command runs in a fresh shell where `conda activate` does not persist. Discover the installed `mea` / `python` / `axonflow-agent` binary explicitly (e.g. `MEA_BIN=$(command -v mea || true); [ -n "$MEA_BIN" ] || for p in "$HOME"/.conda/envs/mea-analysis/bin/mea "$HOME"/mamba/envs/mea-analysis/bin/mea "$HOME"/mambaforge/envs/mea-analysis/bin/mea "$HOME"/miniforge3/envs/mea-analysis/bin/mea "$HOME"/miniconda3/envs/mea-analysis/bin/mea "$HOME"/anaconda3/envs/mea-analysis/bin/mea /home/anaconda3/envs/mea-analysis/bin/mea /opt/conda/envs/mea-analysis/bin/mea; do [ -x "$p" ] && MEA_BIN="$p" && break; done` and `PY_BIN="$(dirname "$MEA_BIN")/python"`) and invoke `"$MEA_BIN"` / `"$PY_BIN"` directly instead of chaining `conda activate`.
-- Resolve `SKILL_DIR` to the actual installed folder containing this `SKILL.md` (checking `~/.agents/skills/axonflow-agent`, `~/.claude/skills/axonflow-agent`, `~/.codex/skills/axonflow-agent`, `./.cursor/skills/axonflow-agent`, `~/.cursor/skills/axonflow-agent`, or the current skill path — installed via `pip install axonflow-agent==2.0.8 && axonflow-agent install-skill` or `git clone`) before running any script under `playbooks/` or `scripts/`.
+- Resolve `SKILL_DIR` to the actual installed folder containing this `SKILL.md` (checking `~/.agents/skills/axonflow-agent`, `~/.claude/skills/axonflow-agent`, `~/.codex/skills/axonflow-agent`, `./.cursor/skills/axonflow-agent`, `~/.cursor/skills/axonflow-agent`, or the current skill path — installed via the paired GitHub release and `axonflow-agent install-skill` or `git clone`) before running any script under `playbooks/` or `scripts/`.
 
 ---
 

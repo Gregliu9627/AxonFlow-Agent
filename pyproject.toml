@@ -34,7 +34,7 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Bio-Informatics",
 ]
 dependencies = [
-    "axonflow-mea==2.0.8",
+    "axonflow-mea==2.0.9",
     "matplotlib>=3.8",
     "click>=8.2",
     "typer>=0.12",
@@ -45,6 +45,9 @@ docs = [
     "playwright>=1.40",
 ]
 dev = [
+    # The packaging tests run pip wheel --no-build-isolation.
+    "setuptools>=69",
+    "wheel",
     "pytest>=8",
     "ruff>=0.6",
 ]
